@@ -38,6 +38,9 @@ const (
 	// the store before it lets the worker accept a task, so the minimum only
 	// has to outlast the moment from that read to the task's lease.
 	removingMinimum = 30 * time.Second
+	// stopRunsWait bounds how long a removal that stops the worker's runs
+	// waits for them to end.
+	stopRunsWait = 2 * time.Minute
 	// certificateHeartbeatInterval bounds how often a coordinator passes a
 	// worker's heartbeat to its certificate record, which the store writes
 	// at most once a day.
@@ -115,6 +118,10 @@ func (r *workerRemovals) addLocked(removals []persis.WorkerCertificateRemoval) {
 		if ok && removalStateRank[removal.State] < removalStateRank[current.State] {
 			continue
 		}
+		// A read that began before a stop request keeps the stop time.
+		if ok && !current.StopRunsAt.IsZero() && (removal.StopRunsAt.IsZero() || current.StopRunsAt.Before(removal.StopRunsAt)) {
+			removal.StopRunsAt = current.StopRunsAt
+		}
 		r.byID[removal.ID] = removal
 		if removal.State == persis.WorkerCertificateRevoked {
 			delete(r.settledAt, removal.ID)
@@ -178,6 +185,20 @@ func (r *workerRemovals) get(id string) (persis.WorkerCertificateRemoval, bool) 
 	return removal, ok
 }
 
+// stopDeadlines returns when the wait for stopped runs of each removing
+// certificate ends, also when it has already passed.
+func (r *workerRemovals) stopDeadlines() map[string]time.Time {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	deadlines := make(map[string]time.Time)
+	for _, removal := range r.byID {
+		if removal.State == persis.WorkerCertificateRemoving && !removal.StopRunsAt.IsZero() {
+			deadlines[removal.ID] = removal.StopRunsAt.Add(stopRunsWait)
+		}
+	}
+	return deadlines
+}
+
 // removing returns the certificates in state removing.
 func (r *workerRemovals) removing() []persis.WorkerCertificateRemoval {
 	r.mu.RLock()
@@ -193,7 +214,8 @@ func (r *workerRemovals) removing() []persis.WorkerCertificateRemoval {
 
 // RemoveWorker revokes the certificate of a worker that is not connected,
 // and marks the certificate of a connected worker removing, so it is
-// revoked once the runs the worker holds end.
+// revoked once the runs the worker holds end. With stop, it also cancels
+// those runs.
 func (h *Handler) RemoveWorker(ctx context.Context, req *coordinatorv1.RemoveWorkerRequest) (*coordinatorv1.RemoveWorkerResponse, error) {
 	if err := h.requirePeerCA(); err != nil {
 		return nil, err
@@ -216,18 +238,19 @@ func (h *Handler) RemoveWorker(ctx context.Context, req *coordinatorv1.RemoveWor
 		}
 		return nil, status.Error(codes.FailedPrecondition, peerTokenWorkerMessage)
 	}
+	stop := req.Runs == coordinatorv1.RemoveWorkerRuns_REMOVE_WORKER_RUNS_STOP
 	if !connected {
-		return h.revokeWorker(ctx, req.WorkerId, hb, now)
+		return h.revokeWorker(ctx, req.WorkerId, hb, now, stop)
 	}
-	return h.startRemoval(ctx, hb.CertificateID, req.WorkerId)
+	return h.startRemoval(ctx, hb.CertificateID, req.WorkerId, stop)
 }
 
 // startRemoval marks the certificate certID removing for the connected
-// worker workerID.
-func (h *Handler) startRemoval(ctx context.Context, certID, workerID string) (*coordinatorv1.RemoveWorkerResponse, error) {
+// worker workerID, and with stop cancels the runs its holders hold.
+func (h *Handler) startRemoval(ctx context.Context, certID, workerID string, stop bool) (*coordinatorv1.RemoveWorkerResponse, error) {
 	// The removal names the worker as it connects now: a worker ID that
 	// changed at a restart may not have reached the record yet.
-	cert, err := h.workerCertificates.MarkRemoving(ctx, certID, workerID, h.clock)
+	cert, err := h.workerCertificates.MarkRemoving(ctx, certID, workerID, h.clock, stop)
 	if errors.Is(err, persis.ErrWorkerCertificateNotFound) {
 		// A worker back after its record was pruned connects before its
 		// heartbeat writes the record again, within a minute.
@@ -251,7 +274,15 @@ func (h *Handler) startRemoval(ctx context.Context, certID, workerID string) (*c
 		resp.State = coordinatorv1.WorkerRemovalState_WORKER_REMOVAL_STATE_REMOVED
 		return resp, nil
 	}
-	logger.Info(ctx, "Worker removal started", tag.WorkerID(workerID), slog.String("certificate-id", cert.ID))
+	logger.Info(ctx, "Worker removal started",
+		tag.WorkerID(workerID), slog.String("certificate-id", cert.ID), slog.Bool("stop-runs", stop))
+	if stop {
+		h.cancelHeldRuns(ctx, removalOf(cert), h.clock())
+		select {
+		case h.removalStarted <- struct{}{}:
+		default:
+		}
+	}
 	return resp, nil
 }
 
@@ -263,7 +294,7 @@ func (h *Handler) startRemoval(ctx context.Context, certID, workerID string) (*c
 // ID in heartbeats refuses the removal. A certificate that an enrollment
 // running alongside records for the worker is revoked
 // too.
-func (h *Handler) revokeWorker(ctx context.Context, workerID string, hb *dispatch.WorkerHeartbeatRecord, now time.Time) (*coordinatorv1.RemoveWorkerResponse, error) {
+func (h *Handler) revokeWorker(ctx context.Context, workerID string, hb *dispatch.WorkerHeartbeatRecord, now time.Time, stop bool) (*coordinatorv1.RemoveWorkerResponse, error) {
 	certs, err := h.workerCertificates.List(ctx)
 	if err != nil {
 		logger.Error(ctx, "Failed to list worker certificates", tag.Error(err))
@@ -304,7 +335,7 @@ func (h *Handler) revokeWorker(ctx context.Context, workerID string, hb *dispatc
 		if !ok {
 			continue
 		}
-		removing, err := h.startRemoval(ctx, cert.ID, holder)
+		removing, err := h.startRemoval(ctx, cert.ID, holder, stop)
 		if err != nil {
 			return nil, err
 		}
@@ -412,11 +443,66 @@ func (h *Handler) revoke(ctx context.Context, id string) error {
 	return nil
 }
 
-// heldRun is a run a worker holds: the DAG run it names, and the attempt
-// the worker runs, or empty when the worker names none.
+// cancelHeldRuns sends the cancel request for each run whose lease names
+// the certificate of removal. A pass that cannot list the leases leaves the
+// runs to the next reread, which sends the requests again.
+func (h *Handler) cancelHeldRuns(ctx context.Context, removal persis.WorkerCertificateRemoval, now time.Time) {
+	leases, err := h.listLeases(ctx)
+	if err != nil {
+		logger.Warn(ctx, "Failed to list run leases to stop a removed worker's runs", tag.WorkerID(removal.WorkerID), tag.Error(err))
+		return
+	}
+	h.stopLeasedRuns(ctx, removal.ID, leases, now)
+}
+
+// heldRun is a run a worker holds: the DAG run its cancel request names,
+// and the attempt the worker runs, or empty when the worker names none.
 type heldRun struct {
 	cancel     *coordinatorv1.RequestCancelRequest
 	attemptKey string
+}
+
+// stopLeasedRuns sends the cancel request for each attempt whose fresh
+// lease in leases names the certificate certID. It reads each lease again
+// first, so a lease that a later write left naming no certificate, as an
+// older coordinator writes it, gets none.
+func (h *Handler) stopLeasedRuns(ctx context.Context, certID string, leases []dispatch.DAGRunLease, now time.Time) {
+	for _, lease := range leases {
+		if lease.CertificateID != certID || !lease.IsFresh(now, h.staleLeaseThreshold) {
+			continue
+		}
+		current, err := h.dagRunLeaseStore.Get(ctx, lease.AttemptKey)
+		if err != nil || current.CertificateID != certID {
+			continue
+		}
+		h.stopAttempt(ctx, &coordinatorv1.RequestCancelRequest{
+			DagName: lease.DAGRun.Name, DagRunId: lease.DAGRun.ID, RootDagRunName: lease.Root.Name, RootDagRunId: lease.Root.ID,
+		}, lease.AttemptKey)
+	}
+}
+
+// stopAttempt requests the abort of the attempt attemptKey of the run that
+// cancel names, when it is still the run's latest attempt. It does not end
+// the attempt itself: the worker that holds its lease learns of the
+// request from its heartbeat and ends the run, and a run whose worker no
+// longer reports ends through the stale-lease check. So an acceptance of
+// the attempt that runs alongside never races its end.
+func (h *Handler) stopAttempt(ctx context.Context, cancel *coordinatorv1.RequestCancelRequest, attemptKey string) {
+	if h.dagRunRepository == nil || attemptKey == "" {
+		return
+	}
+	attempt, err := h.findCancelAttempt(ctx, cancel)
+	if err != nil {
+		logger.Warn(ctx, "Failed to stop a removed worker's run", tag.RunID(cancel.DagRunId), tag.Error(err))
+		return
+	}
+	current, err := attempt.ReadStatus(ctx)
+	if err != nil || current == nil || dispatch.AttemptKeyForStatus(current, attempt.ID()) != attemptKey {
+		return
+	}
+	if err := attempt.Abort(ctx); err != nil {
+		logger.Warn(ctx, "Failed to stop a removed worker's run", tag.RunID(cancel.DagRunId), tag.Error(err))
+	}
 }
 
 // heldRuns returns the runs that the workers of holders hold: those their
@@ -466,7 +552,7 @@ func (h *Handler) startPeerMaintenance(ctx context.Context) {
 	}
 	h.rereadRemovals(ctx)
 	// The prune runs apart from the removal loop, so a slow prune never
-	// holds up a reread.
+	// holds up a reread or a stop deadline.
 	h.peerMaintenance.Go(func() {
 		h.pruneRecords(ctx)
 		prune := time.NewTicker(recordPruneInterval)
@@ -483,12 +569,57 @@ func (h *Handler) startPeerMaintenance(ctx context.Context) {
 	h.peerMaintenance.Go(func() {
 		reread := time.NewTicker(h.removalReread)
 		defer reread.Stop()
+		// stopDeadline wakes the loop when a removal's wait for stopped runs
+		// ends, so it is revoked then and not at the next reread.
+		stopDeadline := time.NewTimer(recordPruneInterval)
+		defer stopDeadline.Stop()
+		// retryAt holds, for each certificate still due after a deadline
+		// pass, as when its revocation failed, when the loop tries it
+		// again, so a failing certificate neither spins the loop nor holds
+		// back another's deadline.
+		retryAt := make(map[string]time.Time)
+		arm := func() {
+			now := h.clock()
+			deadlines := h.removals.stopDeadlines()
+			var next time.Time
+			for id, at := range deadlines {
+				if retry, ok := retryAt[id]; ok && !at.After(now) {
+					at = retry
+				}
+				if next.IsZero() || at.Before(next) {
+					next = at
+				}
+			}
+			for id := range retryAt {
+				if _, ok := deadlines[id]; !ok {
+					delete(retryAt, id)
+				}
+			}
+			// A deadline already past, as one that passed while the loop
+			// started, wakes the loop at once.
+			if !next.IsZero() {
+				stopDeadline.Reset(max(next.Sub(now), 0))
+			}
+		}
+		arm()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-reread.C:
 				h.rereadRemovals(ctx)
+				arm()
+			case <-stopDeadline.C:
+				h.rereadRemovals(ctx)
+				now := h.clock()
+				for id, at := range h.removals.stopDeadlines() {
+					if !at.After(now) {
+						retryAt[id] = now.Add(heartbeatSettleInterval)
+					}
+				}
+				arm()
+			case <-h.removalStarted:
+				arm()
 			}
 		}
 	})
@@ -506,6 +637,14 @@ func (h *Handler) rereadRemovals(ctx context.Context) {
 	removals, err := h.workerCertificates.ListRemovals(ctx)
 	if err != nil {
 		logger.Warn(ctx, "Failed to read the removed workers", tag.Error(err))
+		// A stop removal this copy knows is due once its wait ends,
+		// whatever the other removal records hold.
+		now := h.clock()
+		for _, removal := range h.removals.removing() {
+			if stopRunsDue(removal, now) {
+				_ = h.revoke(ctx, removal.ID)
+			}
+		}
 		return
 	}
 	h.removals.load(removals)
@@ -522,10 +661,34 @@ func (h *Handler) settleRemovals(ctx context.Context, removing []persis.WorkerCe
 		leases, err = h.listLeases(ctx)
 	}
 	if err != nil {
+		// A stop removal past its wait is due whatever the workers hold,
+		// so it is revoked without the lists.
 		logger.Warn(ctx, "Failed to list worker heartbeats or run leases for removing workers", tag.Error(err))
+		for _, removal := range removing {
+			if stopRunsDue(removal, now) {
+				_ = h.revoke(ctx, removal.ID)
+			}
+		}
 		return
 	}
+	// The removals past their stop wait are revoked first, each on its own,
+	// whatever their runs' cancel requests did: a run still held then ends
+	// through the stale-lease check.
 	for _, removal := range removing {
+		if stopRunsDue(removal, now) {
+			_ = h.revoke(ctx, removal.ID)
+		}
+	}
+	for _, removal := range removing {
+		if stopRunsDue(removal, now) {
+			continue
+		}
+		// The cancel requests go out again while a stop removal waits, so
+		// a run that a failed pass missed still gets one. They change
+		// nothing for a run that has one.
+		if !removal.StopRunsAt.IsZero() {
+			h.stopLeasedRuns(ctx, removal.ID, leases, now)
+		}
 		if h.removalDue(removal, presence, leases, now) {
 			_ = h.revoke(ctx, removal.ID)
 		}
@@ -533,12 +696,13 @@ func (h *Handler) settleRemovals(ctx context.Context, removing []persis.WorkerCe
 }
 
 // removalDue reports whether the removing certificate removal is to be
-// revoked: no worker that holds it has a fresh heartbeat, or it was
-// removing for 30 seconds and no worker that holds it holds a run. A worker holds it when its fresh
+// revoked: no worker that holds it has a fresh heartbeat, 2 minutes passed
+// since its runs were asked to stop, or it was removing for 30 seconds and
+// no worker that holds it holds a run. A worker holds it when its fresh
 // heartbeat carries it or when the removal names it, so a worker ID that
 // changes during the removal is still waited for.
 func (h *Handler) removalDue(removal persis.WorkerCertificateRemoval, presence []dispatch.WorkerHeartbeatRecord, leases []dispatch.DAGRunLease, now time.Time) bool {
-	return len(h.removalHolders(removal, presence, now)) == 0 ||
+	return len(h.removalHolders(removal, presence, now)) == 0 || stopRunsDue(removal, now) ||
 		(now.Sub(h.removals.removingSince(removal.ID, now)) >= removingMinimum && len(h.heldRunsOf(removal, presence, leases, now)) == 0)
 }
 
@@ -569,6 +733,12 @@ func (h *Handler) heldRunsOf(removal persis.WorkerCertificateRemoval, presence [
 	return heldRuns(holders, leases, counts, now, h.staleLeaseThreshold)
 }
 
+// stopRunsDue reports whether 2 minutes passed since the removal asked the
+// worker's runs to stop.
+func stopRunsDue(removal persis.WorkerCertificateRemoval, now time.Time) bool {
+	return !removal.StopRunsAt.IsZero() && now.Sub(removal.StopRunsAt) >= stopRunsWait
+}
+
 // pruneRecords deletes the certificate and invite records that the stores'
 // retention rules let go.
 func (h *Handler) pruneRecords(ctx context.Context) {
@@ -584,7 +754,8 @@ func (h *Handler) pruneRecords(ctx context.Context) {
 // observeCertificateHeartbeat records a heartbeat that arrived at at with
 // the worker certificate cert in the certificate's record when pass is set,
 // and settles the certificate's removal when the heartbeat may make it due:
-// it lists no running task after the minimum wait.
+// it lists no running task after the minimum wait, or the wait for stopped
+// runs has passed.
 func (h *Handler) observeCertificateHeartbeat(ctx context.Context, cert *x509.Certificate, req *coordinatorv1.HeartbeatRequest, at time.Time, pass *certificatePass) {
 	certID := cert.Subject.CommonName
 	if pass != nil {
@@ -603,10 +774,11 @@ func (h *Handler) observeCertificateHeartbeat(ctx context.Context, cert *x509.Ce
 	if !ok || removal.State != persis.WorkerCertificateRemoving {
 		return
 	}
-	// The bound keeps a revocation that keeps failing from being retried
-	// at every heartbeat.
+	// Both checks share the bound, so a revocation that keeps failing is
+	// not retried at every heartbeat; the loop's wake at the stop deadline
+	// does not wait for it.
 	idle := len(req.GetStats().GetRunningTasks()) == 0 && at.Sub(h.removals.removingSince(certID, at)) >= removingMinimum
-	if idle && h.removals.settleDue(certID, at) {
+	if (idle || stopRunsDue(removal, at)) && h.removals.settleDue(certID, at) {
 		h.settleRemovals(ctx, []persis.WorkerCertificateRemoval{removal}, at)
 	}
 }
@@ -698,6 +870,7 @@ func removalOf(cert persis.WorkerCertificate) persis.WorkerCertificateRemoval {
 		WorkerID:       cert.WorkerID,
 		WorkerIDs:      cert.WorkerIDs,
 		RemovingAt:     cert.RemovingAt,
+		StopRunsAt:     cert.StopRunsAt,
 	}
 }
 
@@ -789,8 +962,12 @@ func (h *Handler) listPresence(ctx context.Context) ([]dispatch.WorkerHeartbeatR
 // lease of task was created, and refuses the acceptance when the
 // certificate was revoked meanwhile. A refusal leaves the lease, which the
 // stale-lease check ends, since a retry of the same claim may own it. A
-// removal that starts later sees the lease in its own pass.
-func (h *Handler) settleAcceptedRun(ctx context.Context) error {
+// removal with stop that began after the acceptance was checked may have
+// run its own pass before the lease existed, so the run gets its cancel
+// request here; the acceptance stands, and the worker ends the run once it
+// learns of the request. A removal that starts later sees the lease in its
+// own pass.
+func (h *Handler) settleAcceptedRun(ctx context.Context, task *coordinatorv1.Task) error {
 	cert := h.callerCertificate(ctx)
 	if cert == nil {
 		return nil
@@ -808,6 +985,11 @@ func (h *Handler) settleAcceptedRun(ctx context.Context) error {
 	if record.State == persis.WorkerCertificateRevoked {
 		h.removals.apply(removalOf(record))
 		return status.Error(codes.Unauthenticated, removedWorkerMessage)
+	}
+	if !record.StopRunsAt.IsZero() {
+		h.stopAttempt(ctx, &coordinatorv1.RequestCancelRequest{
+			DagName: task.Target, DagRunId: task.DagRunId, RootDagRunName: task.RootDagRunName, RootDagRunId: task.RootDagRunId,
+		}, task.AttemptKey)
 	}
 	return nil
 }
