@@ -280,6 +280,15 @@ message WorkerInfo {
   // Why a plaintext worker uses h2c: peer.insecure, no TLS source, tls
   // failed on the network path, or older version. Empty otherwise.
   string plaintext_reason = 12;
+  // The worker certificate the worker's last heartbeat arrived with, and
+  // the invite it names. Empty for a worker on the peer token.
+  string certificate_id = 13;
+  string invite_id = 14;
+  // True while the worker's certificate is removing.
+  bool removing = 15;
+  // Where the worker runs, as its heartbeat reports. Unspecified when it
+  // reports none.
+  HostEnvironment environment = 16;
 }
 
 // How a worker's heartbeat reaches the coordinator.
