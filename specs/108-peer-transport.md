@@ -25,7 +25,7 @@ call of
 [Coordinator Side](#coordinator-side) of enrollment with the
 [Worker Certificate](#worker-certificate) and its
 [record](#certificate-records), the coordinator side of
-[Revocation](#revocation) and [Removal](#removal) except `stop`, and
+[Revocation](#revocation) and [Removal](#removal), and
 [`dagu worker --check`](#dagu-worker---check) without the lines of invite
 workers. Clients that share a coordinator's data directory use built-in
 TLS. No client enrolls yet, and a worker does not yet act on its removal
@@ -1194,11 +1194,11 @@ The Workers page is the list of workers on System status.
 
 - A coordinator rereads the revoked and `removing` sets every 30 seconds,
   rereads them once more when a removal's 2-minute wait for stopped runs
-  ends, at once when that end has already passed and then at most every 5
-  seconds while the removal stays due, and prunes certificate and ended
-  invite records once a day. A
-  worker with a certificate refreshes its lock at an interval shorter than
-  30 seconds. Nothing else in this spec runs on a timer.
+  ends, at once when that end has already passed, and then at most every 5
+  seconds for each removal that stays due. It prunes certificate and ended
+  invite records once a day. A worker with a certificate refreshes its lock
+  at an interval shorter than 30 seconds. Nothing else in this spec runs on
+  a timer.
 - The reread reads the records of `removing` and `revoked` certificates
   only, so its cost grows with removed workers, not with enrollments.
 - A client that uses the published CA certificate reads it and the registry
