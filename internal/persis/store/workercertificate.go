@@ -69,7 +69,9 @@ type workerCertificateRemovalStoredRecord struct {
 	HolderID string `json:"holder_id,omitempty"`
 	// Acceptances counts the task acceptances recorded during the removal,
 	// so a revocation decided before one fails its compare-and-swap.
-	Acceptances int64 `json:"acceptances,omitempty"`
+	Acceptances   int64     `json:"acceptances,omitempty"`
+	StopRequested bool      `json:"stop_requested,omitempty"`
+	StopRunsAt    time.Time `json:"stop_runs_at,omitzero"`
 }
 
 const (
@@ -215,6 +217,8 @@ func (s *WorkerCertificateStore) ListRemovals(ctx context.Context) ([]persis.Wor
 			State:          cert.State,
 			WorkerID:       cmp.Or(cert.HolderID, cert.WorkerID),
 			RemovingAt:     cert.RemovingAt,
+			StopRequested:  cert.StopRequested,
+			StopRunsAt:     cert.StopRunsAt,
 		})
 	}
 	return removals, nil
@@ -436,7 +440,7 @@ func workerFenceID(workerID string) string {
 	return workerFencePrefix + hex.EncodeToString(sum[:])
 }
 
-func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (persis.WorkerCertificate, error) {
+func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time, stopRuns bool) (persis.WorkerCertificate, error) {
 	var result persis.WorkerCertificate
 	err := retryConflict(ctx, func(ctx context.Context) error {
 		cert, current, err := s.load(ctx, id)
@@ -447,12 +451,13 @@ func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID 
 		if cert.State == persis.WorkerCertificateRevoked {
 			return nil
 		}
+		// Taken for each write attempt, so a slow read or a retried swap
+		// does not count toward the time in removing or the stop's wait.
+		at := now()
 		changed := false
 		if cert.State == persis.WorkerCertificateActive {
 			cert.State = persis.WorkerCertificateRemoving
-			// Taken for each write attempt, so a slow read or a retried
-			// swap does not count toward the time in removing.
-			cert.RemovingAt = now()
+			cert.RemovingAt = at
 			changed = true
 		}
 		// The removal record, not the newer heartbeat that load merges in,
@@ -463,6 +468,10 @@ func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID 
 		cert.HolderID = workerID
 		if known := knownWorkerIDs(cert); !slices.ContainsFunc(known, func(seen persis.WorkerIDSeen) bool { return seen.ID == workerID }) {
 			cert.WorkerIDs = seeWorkerID(known, workerID, cert.RemovingAt)
+			changed = true
+		}
+		if stopRuns && !cert.StopRequested {
+			cert.StopRequested = true
 			changed = true
 		}
 		// Unchanged, cert is the record as stored, with the worker ID of
@@ -476,6 +485,39 @@ func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID 
 			return err
 		}
 		return createOrSwap(ctx, s.col, current, rec)
+	})
+	if err != nil {
+		return persis.WorkerCertificate{}, err
+	}
+	return result, nil
+}
+
+func (s *WorkerCertificateStore) ConfirmStop(ctx context.Context, id string, at time.Time) (persis.WorkerCertificate, error) {
+	var result persis.WorkerCertificate
+	err := retryConflict(ctx, func(ctx context.Context) error {
+		cert, current, err := s.load(ctx, id)
+		if err != nil {
+			return err
+		}
+		result = cert
+		if current == nil || cert.State != persis.WorkerCertificateRemoving || !cert.StopRequested || !cert.StopRunsAt.IsZero() {
+			return nil
+		}
+		removal, err := decodeWorkerCertificateRemovalRecord(current)
+		if err != nil {
+			return err
+		}
+		removal.StopRunsAt = at.UTC()
+		next, err := encodeRemovalRecord(cert.ID, removal)
+		if err != nil {
+			return err
+		}
+		if err := createOrSwap(ctx, s.col, current, next); err != nil {
+			return err
+		}
+		cert.StopRunsAt = removal.StopRunsAt
+		result = cert
+		return nil
 	})
 	if err != nil {
 		return persis.WorkerCertificate{}, err
@@ -741,6 +783,8 @@ func encodeWorkerCertificateRemoval(cert persis.WorkerCertificate, acceptances i
 		RemovingAt:                    cert.RemovingAt.UTC(),
 		HolderID:                      cert.HolderID,
 		Acceptances:                   acceptances,
+		StopRequested:                 cert.StopRequested,
+		StopRunsAt:                    cert.StopRunsAt.UTC(),
 	})
 }
 
@@ -787,5 +831,7 @@ func decodeWorkerCertificateRemoval(rec *persis.Record) (persis.WorkerCertificat
 	cert := payload.certificate(payload.State)
 	cert.RemovingAt = payload.RemovingAt
 	cert.HolderID = payload.HolderID
+	cert.StopRequested = payload.StopRequested
+	cert.StopRunsAt = payload.StopRunsAt
 	return cert, nil
 }
