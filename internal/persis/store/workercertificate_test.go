@@ -41,6 +41,7 @@ func workerCertificate(id string) persis.WorkerCertificate {
 		KeyFingerprint:  secretHash("key of " + id),
 		State:           persis.WorkerCertificateActive,
 		WorkerID:        "worker-" + id,
+		WorkerIDs:       []string{"worker-" + id},
 		Host:            "host-" + id,
 		Environment:     persis.WorkerEnvironmentContainer,
 		CreatedAt:       enrolledAt,
@@ -58,6 +59,18 @@ func getCertificate(t *testing.T, s *store.WorkerCertificateStore, id string) pe
 	cert, err := s.Get(t.Context(), id)
 	require.NoError(t, err)
 	return cert
+}
+
+func recordHeartbeat(t *testing.T, s *store.WorkerCertificateStore, cert persis.WorkerCertificate) persis.WorkerCertificate {
+	t.Helper()
+	stored, err := s.RecordHeartbeat(t.Context(), cert)
+	require.NoError(t, err)
+	return stored
+}
+
+// clockAt returns a clock stopped at at.
+func clockAt(at time.Time) func() time.Time {
+	return func() time.Time { return at }
 }
 
 func setState(t *testing.T, s *store.WorkerCertificateStore, id string, state persis.WorkerCertificateState) persis.WorkerCertificate {
@@ -92,7 +105,7 @@ func TestWorkerCertificateStore_ListOldestFirst(t *testing.T) {
 	createCertificate(t, s, second)
 
 	first.LastHeartbeatAt = enrolledAt.Add(48 * time.Hour)
-	require.NoError(t, s.RecordHeartbeat(ctx, first))
+	recordHeartbeat(t, s, first)
 	first = setState(t, s, "cert-b", persis.WorkerCertificateRemoving)
 
 	certs, err := s.List(ctx)
@@ -107,15 +120,107 @@ func TestWorkerCertificateStore_ListRemovals(t *testing.T) {
 	for _, id := range []string{"active", "removing", "revoked"} {
 		createCertificate(t, s, workerCertificate(id))
 	}
-	setState(t, s, "removing", persis.WorkerCertificateRemoving)
+	removingAt := enrolledAt.Add(time.Hour)
+	_, err := s.MarkRemoving(ctx, "removing", "worker-removing", clockAt(removingAt), true)
+	require.NoError(t, err)
 	setState(t, s, "revoked", persis.WorkerCertificateRevoked)
 
 	removals, err := s.ListRemovals(ctx)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []persis.WorkerCertificateRemoval{
-		{ID: "removing", KeyFingerprint: workerCertificate("removing").KeyFingerprint, State: persis.WorkerCertificateRemoving},
-		{ID: "revoked", KeyFingerprint: workerCertificate("revoked").KeyFingerprint, State: persis.WorkerCertificateRevoked},
+		{
+			ID: "removing", KeyFingerprint: workerCertificate("removing").KeyFingerprint, State: persis.WorkerCertificateRemoving,
+			WorkerID: "worker-removing", WorkerIDs: []string{"worker-removing"}, RemovingAt: removingAt, StopRunsAt: removingAt,
+		},
+		{
+			ID: "revoked", KeyFingerprint: workerCertificate("revoked").KeyFingerprint, State: persis.WorkerCertificateRevoked,
+			WorkerID: "worker-revoked", WorkerIDs: []string{"worker-revoked"},
+		},
 	}, removals)
+}
+
+// A removal keeps the time the certificate became removing and the
+// earliest time its runs were asked to stop, names the worker it was given,
+// and leaves a revoked certificate as it is.
+func TestWorkerCertificateStore_MarkRemoving(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := newWorkerCertificateStore(t)
+	createCertificate(t, s, workerCertificate("cert-1"))
+	first := enrolledAt.Add(time.Hour)
+	later := first.Add(time.Minute)
+
+	finish, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", clockAt(first), false)
+	require.NoError(t, err)
+	assert.Equal(t, persis.WorkerCertificateRemoving, finish.State)
+	assert.Equal(t, "worker-restarted", finish.WorkerID)
+	assert.True(t, finish.RemovingAt.Equal(first))
+	assert.True(t, finish.StopRunsAt.IsZero())
+
+	stop, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", clockAt(later), true)
+	require.NoError(t, err)
+	assert.True(t, stop.RemovingAt.Equal(first))
+	assert.True(t, stop.StopRunsAt.Equal(later))
+	again, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", clockAt(later.Add(time.Minute)), true)
+	require.NoError(t, err)
+	assert.True(t, again.StopRunsAt.Equal(later), "a later request keeps the earlier time")
+	earlier, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", clockAt(later.Add(-time.Second)), true)
+	require.NoError(t, err)
+	assert.True(t, earlier.StopRunsAt.Equal(later.Add(-time.Second)), "an earlier request moves the time earlier")
+	assert.Equal(t, earlier, getCertificate(t, s, "cert-1"))
+
+	revoked := setState(t, s, "cert-1", persis.WorkerCertificateRevoked)
+	assert.True(t, revoked.RemovingAt.Equal(first), "revocation keeps the removal times")
+	got, err := s.MarkRemoving(ctx, "cert-1", "worker-other", clockAt(later.Add(time.Hour)), false)
+	require.NoError(t, err)
+	assert.Equal(t, revoked, got)
+
+	_, err = s.MarkRemoving(ctx, "missing", "worker-restarted", clockAt(later), false)
+	assert.ErrorIs(t, err, persis.ErrWorkerCertificateNotFound)
+}
+
+// A removal that names a worker the newer heartbeat already carries still
+// writes it to the removal record, which ListRemovals reads.
+func TestWorkerCertificateStore_MarkRemovingNamesHeartbeatWorker(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := newWorkerCertificateStore(t)
+	createCertificate(t, s, workerCertificate("cert-1"))
+	removingAt := enrolledAt.Add(time.Hour)
+	_, err := s.MarkRemoving(ctx, "cert-1", "worker-a", clockAt(removingAt), false)
+	require.NoError(t, err)
+	beat := workerCertificate("cert-1")
+	beat.WorkerID = "worker-b"
+	beat.LastHeartbeatAt = removingAt.Add(25 * time.Hour)
+	recordHeartbeat(t, s, beat)
+
+	named := func() string {
+		removals, err := s.ListRemovals(ctx)
+		require.NoError(t, err)
+		require.Len(t, removals, 1)
+		return removals[0].WorkerID
+	}
+	got, err := s.MarkRemoving(ctx, "cert-1", "worker-b", clockAt(removingAt.Add(26*time.Hour)), false)
+	require.NoError(t, err)
+	assert.Equal(t, "worker-b", got.WorkerID)
+	assert.Equal(t, "worker-b", named())
+
+	// The removal named worker-b. Later removals for worker-b, with or
+	// without a write for the stop time, keep worker-b while the newer
+	// heartbeat names worker-c.
+	beat.WorkerID = "worker-c"
+	beat.LastHeartbeatAt = removingAt.Add(50 * time.Hour)
+	recordHeartbeat(t, s, beat)
+	got, err = s.MarkRemoving(ctx, "cert-1", "worker-b", clockAt(removingAt.Add(51*time.Hour)), true)
+	require.NoError(t, err)
+	assert.Equal(t, "worker-b", got.WorkerID)
+	assert.Equal(t, "worker-b", named(), "a stop write keeps the named worker")
+	beat.LastHeartbeatAt = removingAt.Add(77 * time.Hour)
+	recordHeartbeat(t, s, beat)
+	got, err = s.MarkRemoving(ctx, "cert-1", "worker-b", clockAt(removingAt.Add(78*time.Hour)), false)
+	require.NoError(t, err)
+	assert.Equal(t, "worker-b", got.WorkerID, "a call that writes nothing returns the named worker")
+	assert.Equal(t, "worker-b", named())
 }
 
 // A removal that cannot be read fails the read, so a revoked certificate is
@@ -197,7 +302,7 @@ func TestWorkerCertificateStore_RecordHeartbeatRepairsRecord(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
 
 			beat := workerCertificate("cert-1")
-			require.NoError(t, s.RecordHeartbeat(t.Context(), beat))
+			recordHeartbeat(t, s, beat)
 			assert.Equal(t, beat, getCertificate(t, s, "cert-1"))
 		})
 	}
@@ -242,7 +347,7 @@ func TestWorkerCertificateStore_GetDuringRemoval(t *testing.T) {
 	beat.LastHeartbeatAt = enrolledAt.Add(48 * time.Hour)
 	reader, err := store.NewWorkerCertificateStore(&afterFirstGet{Collection: col, hook: func() {
 		setState(t, remover, "cert-1", persis.WorkerCertificateRevoked)
-		require.NoError(t, s.RecordHeartbeat(ctx, beat))
+		recordHeartbeat(t, s, beat)
 	}})
 	require.NoError(t, err)
 
@@ -309,7 +414,6 @@ func (c *staleFirstGet) Get(ctx context.Context, id string) (*persis.Record, err
 // report stays.
 func TestWorkerCertificateStore_RecordHeartbeatRepairKeepsNewerReport(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	dataDir := t.TempDir()
 	path := filepath.Join(dataDir, "worker-certificates", "certs", "cert-1.json")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
@@ -324,10 +428,10 @@ func TestWorkerCertificateStore_RecordHeartbeatRepairKeepsNewerReport(t *testing
 
 	newer := workerCertificate("cert-1")
 	newer.LastHeartbeatAt = enrolledAt.Add(time.Hour)
-	require.NoError(t, first.RecordHeartbeat(ctx, newer))
+	recordHeartbeat(t, first, newer)
 	older := workerCertificate("cert-1")
 	older.WorkerID = "worker-older"
-	require.NoError(t, second.RecordHeartbeat(ctx, older))
+	recordHeartbeat(t, second, older)
 
 	assert.Equal(t, newer, getCertificate(t, first, "cert-1"))
 }
@@ -349,7 +453,6 @@ func (c *staleCorruptRead) Get(ctx context.Context, id string) (*persis.Record, 
 
 func TestWorkerCertificateStore_RecordHeartbeat(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	s, _ := newWorkerCertificateStore(t)
 	cert := workerCertificate("cert-1")
 	createCertificate(t, s, cert)
@@ -357,33 +460,53 @@ func TestWorkerCertificateStore_RecordHeartbeat(t *testing.T) {
 	// Within a day of the stored heartbeat, the same report writes nothing.
 	beat := cert
 	beat.LastHeartbeatAt = enrolledAt.Add(24 * time.Hour)
-	require.NoError(t, s.RecordHeartbeat(ctx, beat))
+	recordHeartbeat(t, s, beat)
 	assert.Equal(t, cert, getCertificate(t, s, "cert-1"))
 
 	beat.LastHeartbeatAt = enrolledAt.Add(24*time.Hour + time.Second)
-	require.NoError(t, s.RecordHeartbeat(ctx, beat))
+	recordHeartbeat(t, s, beat)
 	assert.Equal(t, beat, getCertificate(t, s, "cert-1"))
 
-	// A changed worker ID is written a minute after the last write.
-	renamed := beat
+	// A changed host is written a minute after the last write.
+	moved := beat
+	moved.Host = "host-moved"
+	moved.LastHeartbeatAt = beat.LastHeartbeatAt.Add(time.Second)
+	recordHeartbeat(t, s, moved)
+	assert.Equal(t, beat, getCertificate(t, s, "cert-1"))
+	moved.LastHeartbeatAt = beat.LastHeartbeatAt.Add(time.Minute)
+	recordHeartbeat(t, s, moved)
+	assert.Equal(t, moved, getCertificate(t, s, "cert-1"))
+
+	// A worker ID the record does not name joins its worker IDs at once, so
+	// removal finds the worker by any ID it reported.
+	renamed := moved
 	renamed.WorkerID = "worker-renamed"
-	renamed.LastHeartbeatAt = beat.LastHeartbeatAt.Add(time.Minute)
-	require.NoError(t, s.RecordHeartbeat(ctx, renamed))
+	renamed.LastHeartbeatAt = moved.LastHeartbeatAt.Add(time.Second)
+	recordHeartbeat(t, s, renamed)
+	renamed.WorkerIDs = []string{"worker-cert-1", "worker-renamed"}
 	assert.Equal(t, renamed, getCertificate(t, s, "cert-1"))
 
-	// A report older than the stored heartbeat writes nothing.
+	// A return to a known ID writes nothing, so two workers that share the
+	// certificate under two IDs do not write at every heartbeat.
+	back := renamed
+	back.WorkerID = "worker-cert-1"
+	back.LastHeartbeatAt = renamed.LastHeartbeatAt.Add(time.Second)
+	assert.Equal(t, renamed.WorkerIDs, recordHeartbeat(t, s, back).WorkerIDs)
+	assert.Equal(t, renamed, getCertificate(t, s, "cert-1"))
+
+	// A report older than the stored heartbeat writes nothing, and the
+	// result says the stored worker ID differs from the reported one.
 	late := renamed
 	late.WorkerID = "worker-late"
 	late.LastHeartbeatAt = renamed.LastHeartbeatAt.Add(-time.Hour)
-	require.NoError(t, s.RecordHeartbeat(ctx, late))
+	assert.Equal(t, renamed.WorkerID, recordHeartbeat(t, s, late).WorkerID)
 	assert.Equal(t, renamed, getCertificate(t, s, "cert-1"))
 }
 
-// Two workers that run on one copied certificate report different fields at
+// Two workers that run on one copied certificate report different hosts at
 // every heartbeat. They write the record at most once a minute.
 func TestWorkerCertificateStore_RecordHeartbeatBoundsChanges(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	_, base := newWorkerCertificateStore(t)
 	col := &countingWrites{Collection: base}
 	s, err := store.NewWorkerCertificateStore(col)
@@ -391,7 +514,6 @@ func TestWorkerCertificateStore_RecordHeartbeatBoundsChanges(t *testing.T) {
 	cert := workerCertificate("cert-1")
 	createCertificate(t, s, cert)
 	clone := cert
-	clone.WorkerID = "worker-clone"
 	clone.Host = "host-clone"
 
 	const reports = 180
@@ -403,7 +525,7 @@ func TestWorkerCertificateStore_RecordHeartbeatBoundsChanges(t *testing.T) {
 		}
 		beat.LastHeartbeatAt = enrolledAt.Add(time.Duration(i) * time.Second)
 		before := col.writes
-		require.NoError(t, s.RecordHeartbeat(ctx, beat))
+		recordHeartbeat(t, s, beat)
 		require.LessOrEqual(t, col.writes-before, 1)
 		if col.writes > before {
 			writtenAt = append(writtenAt, beat.LastHeartbeatAt)
@@ -416,6 +538,24 @@ func TestWorkerCertificateStore_RecordHeartbeatBoundsChanges(t *testing.T) {
 		assert.GreaterOrEqual(t, at.Sub(last), time.Minute)
 		last = at
 	}
+}
+
+// A record keeps at most the eight latest worker IDs, so workers that share
+// one certificate under many IDs cannot grow it.
+func TestWorkerCertificateStore_RecordHeartbeatBoundsWorkerIDs(t *testing.T) {
+	t.Parallel()
+	s, _ := newWorkerCertificateStore(t)
+	cert := workerCertificate("cert-1")
+	createCertificate(t, s, cert)
+	var want []string
+	for i := range 10 {
+		beat := cert
+		beat.WorkerID = fmt.Sprintf("worker-%d", i)
+		beat.LastHeartbeatAt = enrolledAt.Add(time.Duration(i+1) * time.Second)
+		recordHeartbeat(t, s, beat)
+		want = append(want, beat.WorkerID)
+	}
+	assert.Equal(t, want[2:], getCertificate(t, s, "cert-1").WorkerIDs)
 }
 
 // countingWrites counts the writes that change a record.
@@ -445,7 +585,6 @@ func (c *countingWrites) count(err error) error {
 
 func TestWorkerCertificateStore_RecordHeartbeatKeepsState(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	s, _ := newWorkerCertificateStore(t)
 	cert := workerCertificate("cert-1")
 	createCertificate(t, s, cert)
@@ -453,7 +592,7 @@ func TestWorkerCertificateStore_RecordHeartbeatKeepsState(t *testing.T) {
 
 	beat := cert
 	beat.LastHeartbeatAt = enrolledAt.Add(48 * time.Hour)
-	require.NoError(t, s.RecordHeartbeat(ctx, beat))
+	recordHeartbeat(t, s, beat)
 
 	got := getCertificate(t, s, "cert-1")
 	assert.Equal(t, persis.WorkerCertificateRevoked, got.State)
@@ -473,7 +612,7 @@ func TestWorkerCertificateStore_RecordHeartbeatAfterPrune(t *testing.T) {
 
 	beat := cert
 	beat.LastHeartbeatAt = enrolledAt.Add(retention + time.Minute)
-	require.NoError(t, s.RecordHeartbeat(ctx, beat))
+	recordHeartbeat(t, s, beat)
 	assert.Equal(t, beat, getCertificate(t, s, "cert-1"))
 }
 

@@ -36,6 +36,7 @@ type workerCertificateStoredRecord struct {
 	InviteID        string                   `json:"invite_id"`
 	KeyFingerprint  []byte                   `json:"key_fingerprint"`
 	WorkerID        string                   `json:"worker_id,omitempty"`
+	WorkerIDs       []string                 `json:"worker_ids,omitempty"`
 	Host            string                   `json:"host,omitempty"`
 	Environment     persis.WorkerEnvironment `json:"environment,omitempty"`
 	CreatedAt       time.Time                `json:"created_at"`
@@ -44,7 +45,9 @@ type workerCertificateStoredRecord struct {
 
 type workerCertificateRemovalStoredRecord struct {
 	workerCertificateStoredRecord
-	State persis.WorkerCertificateState `json:"state"`
+	State      persis.WorkerCertificateState `json:"state"`
+	RemovingAt time.Time                     `json:"removing_at,omitzero"`
+	StopRunsAt time.Time                     `json:"stop_runs_at,omitzero"`
 }
 
 const (
@@ -59,9 +62,14 @@ const (
 	// day per certificate.
 	workerCertificateHeartbeatInterval = 24 * time.Hour
 
-	// workerCertificateChangeInterval bounds the writes of a changed worker
-	// ID, host, or environment to one a minute per certificate, so workers
-	// that share one certificate do not write at every heartbeat.
+	// workerCertificateWorkerIDs bounds the worker IDs a record keeps, so
+	// workers that share one certificate under many IDs cannot grow it.
+	workerCertificateWorkerIDs = 8
+
+	// workerCertificateChangeInterval bounds the writes of a changed host
+	// or environment to one a minute per certificate, so workers that share
+	// one certificate do not write at every heartbeat. A changed worker ID
+	// is written at once, since removal finds a worker by it.
 	workerCertificateChangeInterval = time.Minute
 
 	// workerCertificateRetention is how long an active certificate's
@@ -178,7 +186,15 @@ func (s *WorkerCertificateStore) ListRemovals(ctx context.Context) ([]persis.Wor
 	}
 	removals := make([]persis.WorkerCertificateRemoval, 0, len(removed))
 	for _, cert := range removed {
-		removals = append(removals, persis.WorkerCertificateRemoval{ID: cert.ID, KeyFingerprint: cert.KeyFingerprint, State: cert.State})
+		removals = append(removals, persis.WorkerCertificateRemoval{
+			ID:             cert.ID,
+			KeyFingerprint: cert.KeyFingerprint,
+			State:          cert.State,
+			WorkerID:       cert.WorkerID,
+			WorkerIDs:      cert.WorkerIDs,
+			RemovingAt:     cert.RemovingAt,
+			StopRunsAt:     cert.StopRunsAt,
+		})
 	}
 	return removals, nil
 }
@@ -213,21 +229,26 @@ func withHeartbeat(removed, cert persis.WorkerCertificate) persis.WorkerCertific
 	return removed
 }
 
-func (s *WorkerCertificateStore) RecordHeartbeat(ctx context.Context, cert persis.WorkerCertificate) error {
+func (s *WorkerCertificateStore) RecordHeartbeat(ctx context.Context, cert persis.WorkerCertificate) (persis.WorkerCertificate, error) {
+	var result persis.WorkerCertificate
 	err := retryConflict(ctx, func(ctx context.Context) error {
 		current, stored, err := s.getCertificate(ctx, cert.ID)
 		next := cert
 		switch {
 		case err == nil:
 			if !heartbeatWriteDue(stored, cert) {
+				result = stored
 				return nil
 			}
 			next.InviteID = stored.InviteID
 			next.KeyFingerprint = stored.KeyFingerprint
 			next.CreatedAt = stored.CreatedAt
+			next.WorkerIDs = joinWorkerID(knownWorkerIDs(stored), cert.WorkerID)
 		case errors.Is(err, persis.ErrWorkerCertificateNotFound):
+			next.WorkerIDs = joinWorkerID(nil, cert.WorkerID)
 		case current != nil:
 			// The stored payload cannot be read, so the report replaces it.
+			next.WorkerIDs = joinWorkerID(nil, cert.WorkerID)
 		case errors.Is(err, persis.ErrCorrupt):
 			// The stored file cannot be read at all, so no compare-and-swap
 			// can match it. It is removed only while still unreadable, and
@@ -243,21 +264,113 @@ func (s *WorkerCertificateStore) RecordHeartbeat(ctx context.Context, cert persi
 		if err != nil {
 			return err
 		}
-		return createOrSwap(ctx, s.col, current, rec)
+		if err := createOrSwap(ctx, s.col, current, rec); err != nil {
+			return err
+		}
+		result = next
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("worker certificate store: record heartbeat of %q: %w", cert.ID, err)
+		return persis.WorkerCertificate{}, fmt.Errorf("worker certificate store: record heartbeat of %q: %w", cert.ID, err)
 	}
-	return nil
+	return result, nil
 }
 
 // heartbeatWriteDue reports whether the heartbeat reported in cert is to be
-// written over stored. Both conditions need a newer report, so a delayed
+// written over stored. Each condition needs a newer report, so a delayed
 // report never replaces newer fields.
 func heartbeatWriteDue(stored, cert persis.WorkerCertificate) bool {
 	age := cert.LastHeartbeatAt.Sub(stored.LastHeartbeatAt)
-	changed := cert.WorkerID != stored.WorkerID || cert.Host != stored.Host || cert.Environment != stored.Environment
-	return age > workerCertificateHeartbeatInterval || (changed && age >= workerCertificateChangeInterval)
+	if age <= 0 {
+		return false
+	}
+	changed := cert.Host != stored.Host || cert.Environment != stored.Environment
+	joins := !slices.Contains(knownWorkerIDs(stored), cert.WorkerID)
+	return age > workerCertificateHeartbeatInterval || joins || (changed && age >= workerCertificateChangeInterval)
+}
+
+// knownWorkerIDs returns the worker IDs that cert names: its WorkerIDs, or
+// its WorkerID for a record written before them.
+func knownWorkerIDs(cert persis.WorkerCertificate) []string {
+	if len(cert.WorkerIDs) > 0 {
+		return cert.WorkerIDs
+	}
+	if cert.WorkerID == "" {
+		return nil
+	}
+	return []string{cert.WorkerID}
+}
+
+// joinWorkerID returns ids with id last, dropping the oldest beyond
+// workerCertificateWorkerIDs.
+func joinWorkerID(ids []string, id string) []string {
+	if id == "" {
+		return slices.Clone(ids)
+	}
+	joined := slices.DeleteFunc(slices.Clone(ids), func(known string) bool { return known == id })
+	joined = append(joined, id)
+	if extra := len(joined) - workerCertificateWorkerIDs; extra > 0 {
+		joined = joined[extra:]
+	}
+	return joined
+}
+
+func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time, stopRuns bool) (persis.WorkerCertificate, error) {
+	var result persis.WorkerCertificate
+	err := retryConflict(ctx, func(ctx context.Context) error {
+		cert, current, err := s.load(ctx, id)
+		if err != nil {
+			return err
+		}
+		result = cert
+		if cert.State == persis.WorkerCertificateRevoked {
+			return nil
+		}
+		// Taken for each write attempt, so a slow read or a retried swap
+		// does not count toward the time in removing or the stop's wait.
+		at := now()
+		changed := false
+		if cert.State == persis.WorkerCertificateActive {
+			cert.State = persis.WorkerCertificateRemoving
+			cert.RemovingAt = at
+			changed = true
+		}
+		// The removal record, not the newer heartbeat that load merges in,
+		// is what ListRemovals reads, so the stored ID decides.
+		storedWorkerID := cert.WorkerID
+		if current != nil {
+			if removed, err := decodeWorkerCertificateRemoval(current); err == nil {
+				storedWorkerID = removed.WorkerID
+			}
+		}
+		if workerID != storedWorkerID {
+			changed = true
+		}
+		cert.WorkerID = workerID
+		if known := knownWorkerIDs(cert); !slices.Contains(known, workerID) {
+			cert.WorkerIDs = joinWorkerID(known, workerID)
+			changed = true
+		}
+		if stopRuns && (cert.StopRunsAt.IsZero() || at.Before(cert.StopRunsAt)) {
+			cert.StopRunsAt = at
+			changed = true
+		}
+		// Unchanged, cert is the record as stored, with the worker ID of
+		// the removal record rather than of a newer heartbeat.
+		result = cert
+		if !changed {
+			return nil
+		}
+		rec, err := encodeWorkerCertificateRemoval(cert)
+		if err != nil {
+			return err
+		}
+		return createOrSwap(ctx, s.col, current, rec)
+	})
+	if err != nil {
+		return persis.WorkerCertificate{}, err
+	}
+	return result, nil
 }
 
 func (s *WorkerCertificateStore) SetState(ctx context.Context, id string, state persis.WorkerCertificateState) (persis.WorkerCertificate, error) {
@@ -398,6 +511,7 @@ func storedWorkerCertificate(cert persis.WorkerCertificate) workerCertificateSto
 		InviteID:        cert.InviteID,
 		KeyFingerprint:  cert.KeyFingerprint,
 		WorkerID:        cert.WorkerID,
+		WorkerIDs:       cert.WorkerIDs,
 		Host:            cert.Host,
 		Environment:     cert.Environment,
 		CreatedAt:       cert.CreatedAt.UTC(),
@@ -412,6 +526,7 @@ func (r workerCertificateStoredRecord) certificate(state persis.WorkerCertificat
 		KeyFingerprint:  r.KeyFingerprint,
 		State:           state,
 		WorkerID:        r.WorkerID,
+		WorkerIDs:       r.WorkerIDs,
 		Host:            r.Host,
 		Environment:     r.Environment,
 		CreatedAt:       r.CreatedAt,
@@ -423,6 +538,8 @@ func encodeWorkerCertificateRemoval(cert persis.WorkerCertificate) (*persis.Reco
 	data, err := persis.Encode(workerCertificateRemovalStoredRecord{
 		workerCertificateStoredRecord: storedWorkerCertificate(cert),
 		State:                         cert.State,
+		RemovingAt:                    cert.RemovingAt.UTC(),
+		StopRunsAt:                    cert.StopRunsAt.UTC(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("worker certificate store: encode removal of %q: %w", cert.ID, err)
@@ -439,5 +556,8 @@ func decodeWorkerCertificateRemoval(rec *persis.Record) (persis.WorkerCertificat
 	if rank := workerCertificateStateRank[payload.State]; payload.ID == "" || rank == 0 {
 		return persis.WorkerCertificate{}, fmt.Errorf("worker certificate store: record %q is not a removal", rec.ID)
 	}
-	return payload.certificate(payload.State), nil
+	cert := payload.certificate(payload.State)
+	cert.RemovingAt = payload.RemovingAt
+	cert.StopRunsAt = payload.StopRunsAt
+	return cert, nil
 }

@@ -416,7 +416,9 @@ func WithDispatchReservationTTL(ttl time.Duration) DispatchTaskStoreOption {
 }
 
 // WithDispatchAdmissionLiveness enables admission cleanup against shared
-// distributed liveness stores.
+// distributed liveness stores. An expired claim whose attempt has a lease
+// that the claim's acceptance wrote then goes without returning its task to
+// the queue.
 func WithDispatchAdmissionLiveness(
 	leaseStore dispatch.DAGRunLeaseStore,
 	activeRunStore dispatch.ActiveDistributedRunStore,
@@ -1128,6 +1130,22 @@ func (s *DispatchTaskStore) recycleExpiredClaims(ctx context.Context) error {
 			continue
 		}
 
+		// A claim whose acceptance wrote the attempt's lease is the
+		// lease's now, as when the acceptance was refused after the write;
+		// the stale-lease check ends that attempt, so the claim goes
+		// without its task returning to the queue.
+		leased, err := s.claimLeased(ctx, payload)
+		if err != nil {
+			return err
+		}
+		if leased {
+			if err := s.col.CompareAndDelete(ctx, rec); err != nil && !errors.Is(err, persis.ErrNotFound) && !errors.Is(err, persis.ErrConflict) {
+				return err
+			}
+			s.index.removeClaim(id)
+			continue
+		}
+
 		if err := s.releaseClaim(ctx, rec, payload, now); err != nil {
 			if errors.Is(err, persis.ErrNotFound) || errors.Is(err, persis.ErrConflict) {
 				s.index.removeClaim(id)
@@ -1137,6 +1155,23 @@ func (s *DispatchTaskStore) recycleExpiredClaims(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// claimLeased reports whether the attempt of the claim in payload has a
+// lease that the claim's acceptance wrote. Without a lease store it
+// reports false.
+func (s *DispatchTaskStore) claimLeased(ctx context.Context, payload dispatchTaskPayload) (bool, error) {
+	if s.admissionLeaseStore == nil || payload.Task == nil || payload.Task.AttemptKey == "" || payload.ClaimToken == "" {
+		return false, nil
+	}
+	lease, err := s.admissionLeaseStore.Get(ctx, payload.Task.AttemptKey)
+	if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return lease.ClaimToken == payload.ClaimToken, nil
 }
 
 func (s *DispatchTaskStore) releaseClaim(
