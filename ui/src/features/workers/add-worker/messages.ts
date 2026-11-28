@@ -6,6 +6,13 @@ import { defineMessages } from '@/features/workflow-workspace/messages/define';
 /** The static messages of the Add worker dialog. */
 export const addWorkerMessages = defineMessages({
   en: {
+    'Show it': 'Show it',
+    'The invite you created is on the {tab} tab.':
+      'The invite you created is on the {tab} tab.',
+    "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:":
+      "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:",
+    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.':
+      'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.',
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.",
     'Diagnostic command copied': 'Diagnostic command copied',
@@ -35,8 +42,6 @@ export const addWorkerMessages = defineMessages({
       'Run this on the worker host. From a fresh container, it shows whether the host reaches the address and what the coordinator answers:',
     'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:':
       'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:',
-    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.':
-      'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.',
     'Switch to the local server to add a worker.':
       'Switch to the local server to add a worker.',
     'Copy the change': 'Copy the change',
@@ -68,8 +73,6 @@ export const addWorkerMessages = defineMessages({
       'The address holds an invite. The invite goes only into the commands.',
     'Address and port': 'Address and port',
     'Look for the worker again': 'Look for the worker again',
-    "Run this against the cluster. The worker's log names the cause:":
-      "Run this against the cluster. The worker's log names the cause:",
     'Label {position} sets {key}, which a worker sets from its own host.':
       'Label {position} sets {key}, which a worker sets from its own host.',
     'Label {position} breaks the worker label rule: a key takes letters, digits, -, _, and ., at most 63, and a value also /, at most 255, each starting with a letter or digit.':
@@ -168,6 +171,13 @@ export const addWorkerMessages = defineMessages({
     'Shown after steps 1 and 2': 'Shown after steps 1 and 2',
   },
   'zh-CN': {
+    'Show it': '显示',
+    'The invite you created is on the {tab} tab.':
+      '您创建的邀请在 {tab} 标签页中。',
+    "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:":
+      '请使用应用清单时相同的 kubectl 上下文和命名空间运行此命令。Worker 的日志会说明原因：',
+    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.':
+      '在 Worker 主机上运行此命令，该主机需要 Docker。如需在同一主机上运行另一个 Worker，请将卷 dagu-worker 改为它自己的卷，并使用新的邀请或可重复使用的邀请。',
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       '输入协调器 Service 的地址和端口。其他命名空间中的 Worker 需要使用带命名空间的名称，例如 dagu-coordinator.<namespace>.svc:50055。',
     'Diagnostic command copied': '诊断命令已复制',
@@ -197,8 +207,6 @@ export const addWorkerMessages = defineMessages({
       '在 Worker 主机上运行以下命令。它在新的容器中显示该主机能否访问该地址以及协调器的响应：',
     'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:':
       '在 Worker 主机上运行以下命令。它使用空的数据目录，因此即使 Worker 已加入也会发起连接，并显示该主机能否访问该地址以及协调器的响应：',
-    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.':
-      '在 Worker 主机上运行以下命令，该主机需要 Docker。若要在同一主机上添加另一个 Worker，请将卷 dagu-worker 改为它自己的卷。',
     'Switch to the local server to add a worker.':
       '切换到本地服务器以添加 Worker。',
     'Copy the change': '复制修改内容',
@@ -230,8 +238,6 @@ export const addWorkerMessages = defineMessages({
       '地址中包含邀请。邀请只应放在命令中。',
     'Address and port': '地址和端口',
     'Look for the worker again': '再次查找 Worker',
-    "Run this against the cluster. The worker's log names the cause:":
-      '在集群上运行以下命令。Worker 的日志会说明原因：',
     'Label {position} sets {key}, which a worker sets from its own host.':
       '第 {position} 个标签设置了 {key}，而 Worker 会根据自身主机设置它。',
     'Label {position} breaks the worker label rule: a key takes letters, digits, -, _, and ., at most 63, and a value also /, at most 255, each starting with a letter or digit.':
@@ -328,6 +334,13 @@ export const addWorkerMessages = defineMessages({
     'Shown after steps 1 and 2': '完成步骤 1 和 2 后显示',
   },
   ja: {
+    'Show it': '表示',
+    'The invite you created is on the {tab} tab.':
+      '作成した招待は {tab} タブにあります。',
+    "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:":
+      'マニフェストを適用したときと同じ kubectl のコンテキストと名前空間でこれを実行してください。ワーカーのログに原因が示されます:',
+    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.':
+      'ワーカーホストでこれを実行してください。ホストには Docker が必要です。同じホストで別のワーカーを動かす場合は、ボリューム dagu-worker をそのワーカー専用のものに変え、新しい招待か再利用可能な招待を使ってください。',
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'コーディネーター Service のアドレスとポートを入力してください。別の名前空間のワーカーには、dagu-coordinator.<namespace>.svc:50055 のような名前空間付きの名前が必要です。',
     'Diagnostic command copied': '診断コマンドをコピーしました',
@@ -358,8 +371,6 @@ export const addWorkerMessages = defineMessages({
       'ワーカーのホストでこれを実行してください。新しいコンテナで、ホストがアドレスに届くかとコーディネーターの応答を表示します:',
     'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:':
       'ワーカーのホストでこれを実行してください。空のデータディレクトリを使うので、ワーカーが参加した後でも接続し、ホストがアドレスに届くかとコーディネーターの応答を表示します:',
-    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.':
-      'ワーカーのホストでこれを実行してください。Docker が必要です。同じホストに別のワーカーを追加するときは、ボリューム dagu-worker をそのワーカー専用の名前に変えてください。',
     'Switch to the local server to add a worker.':
       'ワーカーを追加するにはローカルサーバーに切り替えてください。',
     'Copy the change': '変更をコピー',
@@ -391,8 +402,6 @@ export const addWorkerMessages = defineMessages({
       'アドレスに招待が含まれています。招待はコマンドにだけ入れます。',
     'Address and port': 'アドレスとポート',
     'Look for the worker again': 'ワーカーをもう一度探す',
-    "Run this against the cluster. The worker's log names the cause:":
-      'クラスターに対してこれを実行してください。ワーカーのログに原因が示されます:',
     'Label {position} sets {key}, which a worker sets from its own host.':
       'ラベル {position} は {key} を設定していますが、これはワーカーが自身のホストから設定します。',
     'Label {position} breaks the worker label rule: a key takes letters, digits, -, _, and ., at most 63, and a value also /, at most 255, each starting with a letter or digit.':
@@ -492,6 +501,13 @@ export const addWorkerMessages = defineMessages({
     'Shown after steps 1 and 2': 'ステップ 1 と 2 の後に表示',
   },
   de: {
+    'Show it': 'Anzeigen',
+    'The invite you created is on the {tab} tab.':
+      'Die erstellte Einladung ist im Tab {tab}.',
+    "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:":
+      'Führen Sie dies mit demselben kubectl-Kontext und Namespace aus, mit dem Sie das Manifest angewendet haben. Das Log des Workers nennt die Ursache:',
+    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.':
+      'Führen Sie dies auf dem Worker-Host aus, der Docker braucht. Für einen weiteren Worker auf demselben Host ändern Sie das Volume dagu-worker in ein eigenes und verwenden eine neue oder eine wiederverwendbare Einladung.',
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Geben Sie Adresse und Port des Koordinator-Service ein. Worker in einem anderen Namespace brauchen seinen Namen mit Namespace, etwa dagu-coordinator.<namespace>.svc:50055.',
     'Diagnostic command copied': 'Diagnosebefehl kopiert',
@@ -522,8 +538,6 @@ export const addWorkerMessages = defineMessages({
       'Führen Sie dies auf dem Worker-Host aus. In einem frischen Container zeigt es, ob der Host die Adresse erreicht und was der Koordinator antwortet:',
     'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:':
       'Führen Sie dies auf dem Worker-Host aus. Mit einem leeren Datenverzeichnis wählt es sich auch nach dem Beitritt des Workers ein und zeigt, ob der Host die Adresse erreicht und was der Koordinator antwortet:',
-    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.':
-      'Führen Sie dies auf dem Worker-Host aus, der Docker braucht. Für einen weiteren Worker auf demselben Host ändern Sie das Volume dagu-worker in ein eigenes.',
     'Switch to the local server to add a worker.':
       'Wechseln Sie zum lokalen Server, um einen Worker hinzuzufügen.',
     'Copy the change': 'Änderung kopieren',
@@ -555,8 +569,6 @@ export const addWorkerMessages = defineMessages({
       'Die Adresse enthält eine Einladung. Die Einladung gehört nur in die Befehle.',
     'Address and port': 'Adresse und Port',
     'Look for the worker again': 'Erneut nach dem Worker suchen',
-    "Run this against the cluster. The worker's log names the cause:":
-      'Führen Sie dies gegen den Cluster aus. Das Log des Workers nennt die Ursache:',
     'Label {position} sets {key}, which a worker sets from its own host.':
       'Label {position} setzt {key}, das ein Worker selbst aus seinem Host setzt.',
     'Label {position} breaks the worker label rule: a key takes letters, digits, -, _, and ., at most 63, and a value also /, at most 255, each starting with a letter or digit.':
@@ -662,6 +674,13 @@ export const addWorkerMessages = defineMessages({
     'Shown after steps 1 and 2': 'Erscheint nach Schritt 1 und 2',
   },
   fr: {
+    'Show it': 'L’afficher',
+    'The invite you created is on the {tab} tab.':
+      'L’invitation créée se trouve dans l’onglet {tab}.',
+    "Run this with the same kubectl context and namespace you applied the manifest with. The worker's log names the cause:":
+      'Exécutez ceci avec le même contexte kubectl et le même espace de noms que pour appliquer le manifeste. Le journal du worker indique la cause :',
+    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own and use a new invite, or a reusable one.':
+      'Exécutez ceci sur l’hôte du worker, qui a besoin de Docker. Pour un autre worker sur le même hôte, remplacez le volume dagu-worker par un volume qui lui est propre et utilisez une nouvelle invitation, ou une invitation réutilisable.',
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Saisissez l’adresse et le port du Service du coordinateur. Les workers d’un autre espace de noms ont besoin de son nom qualifié par l’espace de noms, par exemple dagu-coordinator.<namespace>.svc:50055.',
     'Diagnostic command copied': 'Commande de diagnostic copiée',
@@ -692,8 +711,6 @@ export const addWorkerMessages = defineMessages({
       'Exécutez ceci sur l’hôte du worker. Dans un nouveau conteneur, cela montre si l’hôte joint l’adresse et ce que répond le coordinateur :',
     'Run this on the worker host. From an empty data directory, it dials even after the worker joined, and shows whether the host reaches the address and what the coordinator answers:':
       'Exécutez ceci sur l’hôte du worker. Avec un répertoire de données vide, cela se connecte même après que le worker a rejoint, et montre si l’hôte joint l’adresse et ce que répond le coordinateur :',
-    'Run this on the worker host, which needs Docker. For another worker on the same host, change the volume dagu-worker to one of its own.':
-      'Exécutez ceci sur l’hôte du worker, qui a besoin de Docker. Pour un autre worker sur le même hôte, remplacez le volume dagu-worker par un volume qui lui est propre.',
     'Switch to the local server to add a worker.':
       'Passez au serveur local pour ajouter un worker.',
     'Copy the change': 'Copier la modification',
@@ -725,8 +742,6 @@ export const addWorkerMessages = defineMessages({
       'L’adresse contient une invitation. L’invitation va seulement dans les commandes.',
     'Address and port': 'Adresse et port',
     'Look for the worker again': 'Chercher à nouveau le worker',
-    "Run this against the cluster. The worker's log names the cause:":
-      'Exécutez ceci sur le cluster. Le journal du worker en donne la cause :',
     'Label {position} sets {key}, which a worker sets from its own host.':
       'Le label {position} définit {key}, que le worker définit d’après son propre hôte.',
     'Label {position} breaks the worker label rule: a key takes letters, digits, -, _, and ., at most 63, and a value also /, at most 255, each starting with a letter or digit.':
