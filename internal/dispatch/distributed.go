@@ -147,6 +147,9 @@ type WorkerHeartbeatRecord struct {
 	Connection WorkerConnection `json:"connection,omitempty"`
 	// PlaintextReason is why a plaintext worker uses h2c.
 	PlaintextReason string `json:"plaintextReason,omitempty"`
+	// Environment is where the worker runs: host, container, or
+	// kubernetes. Empty when the worker reports none.
+	Environment string `json:"environment,omitempty"`
 }
 
 // WorkerConnection is how a worker's heartbeat reaches the coordinator.
