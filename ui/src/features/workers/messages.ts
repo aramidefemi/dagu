@@ -150,6 +150,7 @@ export const workerAdminMessages = defineMessages({
       'The coordinator uses its own certificates, so it has no worker certificates to remove.',
     'Stop the worker on its host, or change the peer token.':
       'Stop the worker on its host, or change the peer token.',
+    'Invite to delete: {id} ({kind})': 'Invite to delete: {id} ({kind})',
     'Invite {id} was not deleted.': 'Invite {id} was not deleted.',
   },
   'zh-CN': {
@@ -294,6 +295,7 @@ export const workerAdminMessages = defineMessages({
       'Coordinator 使用自己的证书，因此没有可移除的 Worker 证书。',
     'Stop the worker on its host, or change the peer token.':
       '请在其主机上停止该 Worker，或更换 peer token。',
+    'Invite to delete: {id} ({kind})': '要删除的邀请：{id}（{kind}）',
     'Invite {id} was not deleted.': '邀请 {id} 未被删除。',
   },
   ja: {
@@ -442,6 +444,7 @@ export const workerAdminMessages = defineMessages({
       'コーディネーターは独自の証明書を使っているため、削除できるワーカー証明書がありません。',
     'Stop the worker on its host, or change the peer token.':
       'そのホストでワーカーを停止するか、peer token を変更してください。',
+    'Invite to delete: {id} ({kind})': '削除する招待：{id}（{kind}）',
     'Invite {id} was not deleted.': '招待 {id} は削除されませんでした。',
   },
   de: {
@@ -592,6 +595,7 @@ export const workerAdminMessages = defineMessages({
       'Der Coordinator nutzt eigene Zertifikate und hat daher keine Worker-Zertifikate zum Entfernen.',
     'Stop the worker on its host, or change the peer token.':
       'Stoppen Sie den Worker auf seinem Host, oder ändern Sie das Peer-Token.',
+    'Invite to delete: {id} ({kind})': 'Zu löschende Einladung: {id} ({kind})',
     'Invite {id} was not deleted.': 'Die Einladung {id} wurde nicht gelöscht.',
   },
   fr: {
@@ -741,6 +745,7 @@ export const workerAdminMessages = defineMessages({
       'Le coordinateur utilise ses propres certificats, il n’a donc aucun certificat de worker à retirer.',
     'Stop the worker on its host, or change the peer token.':
       'Arrêtez le worker sur son hôte, ou changez le jeton de pair.',
+    'Invite to delete: {id} ({kind})': 'Invitation à supprimer : {id} ({kind})',
     'Invite {id} was not deleted.': 'L’invitation {id} n’a pas été supprimée.',
   },
 });
