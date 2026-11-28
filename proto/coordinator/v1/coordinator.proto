@@ -116,6 +116,11 @@ service CoordinatorService {
   // Enroll issues a worker certificate for the key of a certificate signing
   // request, admitted by an invite. It needs built-in TLS and no peer token.
   rpc Enroll (EnrollRequest) returns (EnrollResponse);
+
+  // RemoveWorker revokes the certificates of a worker that joined with an
+  // invite: at once when the worker is not connected, and once the runs it
+  // holds end when it is. It takes the peer token.
+  rpc RemoveWorker (RemoveWorkerRequest) returns (RemoveWorkerResponse);
 }
 
 // Request message for polling a task.
@@ -918,4 +923,35 @@ message EnrollRequest {
 message EnrollResponse {
   bytes certificate = 1;     // DER worker certificate
   bytes ca_certificate = 2;  // DER peer CA certificate
+}
+
+message RemoveWorkerRequest {
+  string worker_id = 1;
+  RemoveWorkerRuns runs = 2;
+}
+
+// What a removal does with the runs the worker holds.
+enum RemoveWorkerRuns {
+  REMOVE_WORKER_RUNS_UNSPECIFIED = 0;  // As REMOVE_WORKER_RUNS_FINISH
+  REMOVE_WORKER_RUNS_FINISH = 1;       // Lets them finish
+  // Tries the cancel request for each of them; the certificate is revoked
+  // 2 minutes later at the latest, also with runs still held.
+  REMOVE_WORKER_RUNS_STOP = 2;
+}
+
+message RemoveWorkerResponse {
+  WorkerRemovalState state = 1;
+  // The certificates the removal revokes: the one the connected worker
+  // holds, or, for a worker that is not connected, each one whose record
+  // names the worker ID among the IDs its heartbeats reported, or that the
+  // worker's last heartbeat carried.
+  repeated string certificate_ids = 2;
+}
+
+enum WorkerRemovalState {
+  WORKER_REMOVAL_STATE_UNSPECIFIED = 0;
+  // The worker gets no new task, and its certificate is revoked once the
+  // runs it holds end.
+  WORKER_REMOVAL_STATE_REMOVING = 1;
+  WORKER_REMOVAL_STATE_REMOVED = 2;  // The certificate is revoked
 }

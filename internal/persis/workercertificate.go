@@ -48,10 +48,22 @@ type WorkerCertificateStore interface {
 	// cert.LastHeartbeatAt, with the worker ID, host, and environment it
 	// reported. A report not newer than the stored heartbeat writes nothing.
 	// Otherwise it writes when the stored heartbeat is more than a day
-	// older, or at least a minute older and a reported field changed. It
+	// older, when the worker ID is not among the stored worker IDs, which
+	// it joins, or when it is at least a minute older and the host or
+	// environment changed. It
 	// keeps the stored state. A pruned or unreadable record is recorded
-	// again from cert.
-	RecordHeartbeat(ctx context.Context, cert WorkerCertificate) error
+	// again from cert. It returns the heartbeat fields as stored, so a
+	// caller can tell a reported change that is still to be written.
+	RecordHeartbeat(ctx context.Context, cert WorkerCertificate) (WorkerCertificate, error)
+
+	// MarkRemoving moves an active certificate to removing, naming workerID
+	// as the worker that holds it, at the time now gives as the record is
+	// written. With stopRuns, it also records that time as when the removal
+	// asked the worker's runs to stop, unless an earlier time is recorded.
+	// A removing certificate keeps the time it became removing and takes
+	// workerID, and a revoked one stays as it is. It returns the record as
+	// stored, or [ErrWorkerCertificateNotFound].
+	MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time, stopRuns bool) (WorkerCertificate, error)
 
 	// SetState moves the certificate to state and returns the record as
 	// stored. States only move forward, from active to removing to revoked;
@@ -77,6 +89,10 @@ type WorkerCertificate struct {
 	State          WorkerCertificateState
 	// WorkerID is the worker ID at the last recorded heartbeat.
 	WorkerID string
+	// WorkerIDs are the worker IDs the certificate's recorded heartbeats
+	// reported, oldest first, at most the eight latest. A record written
+	// before the field has none, and names only WorkerID.
+	WorkerIDs []string
 	// Host is the host name the worker reported.
 	Host        string
 	Environment WorkerEnvironment
@@ -84,6 +100,11 @@ type WorkerCertificate struct {
 	CreatedAt time.Time
 	// LastHeartbeatAt is zero before the first recorded heartbeat.
 	LastHeartbeatAt time.Time
+	// RemovingAt is when the certificate became removing, or zero.
+	RemovingAt time.Time
+	// StopRunsAt is when its removal asked the worker's runs to stop, or
+	// zero.
+	StopRunsAt time.Time
 }
 
 // WorkerCertificateRemoval is a certificate in state removing or revoked.
@@ -92,6 +113,12 @@ type WorkerCertificateRemoval struct {
 	// KeyFingerprint is the certificate's [WorkerCertificate.KeyFingerprint].
 	KeyFingerprint []byte
 	State          WorkerCertificateState
+	// WorkerID is the certificate's [WorkerCertificate.WorkerID].
+	WorkerID string
+	// WorkerIDs is the certificate's [WorkerCertificate.WorkerIDs].
+	WorkerIDs  []string
+	RemovingAt time.Time
+	StopRunsAt time.Time
 }
 
 // WorkerCertificateState is where a certificate is in its removal.

@@ -67,6 +67,21 @@ type heartbeatInfo struct {
 	connectionTokens bool
 	connection       peerConnection
 	environment      coordinatorv1.HostEnvironment
+
+	host string
+	// certificateID is the worker certificate the heartbeat arrived with,
+	// and certificatePass the latest pass to its record, which the
+	// following heartbeats with that certificate and host share.
+	certificateID   string
+	certificatePass *certificatePass
+}
+
+// certificatePass is a heartbeat's pass to its certificate's record. The
+// heartbeats that follow share it, so a failed pass is retried by the next
+// of them, and a newer pass is another value.
+type certificatePass struct {
+	// recheckAt is when the next heartbeat passes again. h.mu guards it.
+	recheckAt time.Time
 }
 
 // defaultStaleHeartbeatThreshold is the default duration after which a worker's heartbeat is considered stale.
@@ -216,6 +231,11 @@ type Handler struct {
 	peerCA                    *PeerCA                            // Signs worker certificates; nil without built-in TLS
 	workerInvites             persis.WorkerInviteStore           // Invites that admit enrollments
 	workerCertificates        persis.WorkerCertificateStore      // Records of issued worker certificates
+	removals                  workerRemovals                     // Certificates in removal, refused or given no task
+	peerMaintenance           sync.WaitGroup                     // The removal reread and the daily prune
+	removalStarted            chan struct{}                      // Wakes the reread loop for a new stop deadline
+	clock                     func() time.Time                   // The time removals and certificate heartbeats use
+	removalReread             time.Duration                      // How often the removals are reread
 
 	// Open attempts cache for status persistence
 	attemptsMu   sync.RWMutex
@@ -419,6 +439,9 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		peerCA:                    cfg.PeerCA,
 		workerInvites:             cfg.WorkerInviteStore,
 		workerCertificates:        cfg.WorkerCertificateStore,
+		clock:                     time.Now,
+		removalReread:             removalRereadInterval,
+		removalStarted:            make(chan struct{}, 1),
 		staleHeartbeatThreshold:   cfg.StaleHeartbeatThreshold,
 		staleLeaseThreshold:       cfg.StaleLeaseThreshold,
 		workerWaitTimeout:         cfg.WorkerWaitTimeout,
@@ -555,12 +578,28 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 		}
 	}
 
+	cert := h.callerCertificate(ctx)
 	pollWait := h.dispatchPollInitialWait
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		observedGeneration, _ := h.dispatchWakeSnapshot()
+		if cert != nil {
+			// A revocation during the long poll ends it.
+			removal, removed := h.removals.get(cert.Subject.CommonName)
+			if removal.State == persis.WorkerCertificateRevoked {
+				return nil, status.Error(codes.Unauthenticated, removedWorkerMessage)
+			}
+			// A removing worker gets no new task, so it waits as when none
+			// is pending.
+			if removed {
+				if _, err := h.waitForDispatchPollRetry(ctx, req.PollerId, observedGeneration, h.dispatchPollMaxWait); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
 		claimed, err := h.dispatchTaskStore.ClaimNext(ctx, dispatch.DispatchTaskClaim{
 			WorkerID:     req.WorkerId,
 			PollerID:     req.PollerId,
@@ -572,6 +611,19 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 		})
 		if err != nil {
 			return nil, status.Error(codes.Internal, "failed to claim task: "+err.Error())
+		}
+		if claimed != nil && claimed.Task != nil && cert != nil {
+			// A removal that this coordinator applied while it claimed the
+			// task takes the task back before the worker sees it.
+			if removal, removed := h.removals.get(cert.Subject.CommonName); removed {
+				if err := h.dispatchTaskStore.ReleaseClaim(context.WithoutCancel(ctx), claimed.ClaimToken); err != nil && !errors.Is(err, dispatch.ErrDispatchTaskNotFound) {
+					logger.Warn(ctx, "Failed to return a removing worker's task to the queue", tag.WorkerID(req.WorkerId), tag.Error(err))
+				}
+				if removal.State == persis.WorkerCertificateRevoked {
+					return nil, status.Error(codes.Unauthenticated, removedWorkerMessage)
+				}
+				continue
+			}
 		}
 		if claimed != nil && claimed.Task != nil {
 			claimed.Task.WorkerID = req.WorkerId
@@ -684,8 +736,27 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 		}
 	}
 	// A run bound to a worker node fails at once while its worker is offline,
-	// or too old for the run's connections, rather than waiting for it
-	// (RFC 013 §Matching).
+	// in removal, or too old for the run's connections, rather than waiting
+	// for it (RFC 013 §Matching).
+	// The removal state comes first and is read from the store, since this
+	// coordinator's copy may not hold another coordinator's removal yet. A
+	// repeat of a dispatch admitted before the removal still goes through.
+	if req.Task.BoundNode != "" {
+		removing, err := h.workerInRemoval(ctx, req.Task.TargetWorkerId)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "failed to read the worker's removal state; try again")
+		}
+		if removing {
+			admitted, err := h.admittedRepeat(ctx, req.Task)
+			if err != nil {
+				return nil, status.Error(prepareAttemptErrorCode(err), "failed to prepare attempt: "+err.Error())
+			}
+			if admitted {
+				return &coordinatorv1.DispatchResponse{}, nil
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "worker node %q is being removed", req.Task.BoundNode)
+		}
+	}
 	if shortfall != nil && req.Task.BoundNode != "" {
 		if errors.Is(shortfall, errNoConnectionWorkers) {
 			return nil, status.Errorf(codes.FailedPrecondition, "worker node %q: %v", req.Task.BoundNode, shortfall)
@@ -2150,10 +2221,10 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 	if req.WorkerId == "" {
 		return nil, status.Error(codes.InvalidArgument, "worker_id is required")
 	}
-	receivedAt := time.Now().UTC()
-	connection := callerConnection(ctx, h.peerCA)
-	h.mu.Lock()
-	h.heartbeats[req.WorkerId] = &heartbeatInfo{
+	receivedAt := h.clock().UTC()
+	cert := h.callerCertificate(ctx)
+	connection := callerConnection(ctx, cert)
+	info := &heartbeatInfo{
 		workerID:        req.WorkerId,
 		labels:          req.Labels,
 		stats:           req.Stats,
@@ -2163,7 +2234,25 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 		connectionTokens: req.ConnectionTokens,
 		connection:       connection,
 		environment:      req.Environment,
+
+		host: req.Host,
 	}
+	var pass *certificatePass
+	h.mu.Lock()
+	if cert != nil {
+		info.certificateID = cert.Subject.CommonName
+		prev := h.heartbeats[req.WorkerId]
+		if prev != nil && prev.certificateID == info.certificateID && prev.host == req.Host &&
+			prev.certificatePass != nil && receivedAt.Before(prev.certificatePass.recheckAt) {
+			info.certificatePass = prev.certificatePass
+		} else {
+			// Until the pass reports that the record holds this worker ID
+			// and host, a heartbeat passes again a minute later.
+			pass = &certificatePass{recheckAt: receivedAt.Add(certificateChangeRecheck)}
+			info.certificatePass = pass
+		}
+	}
+	h.heartbeats[req.WorkerId] = info
 	h.mu.Unlock()
 
 	if h.workerHeartbeatStore != nil {
@@ -2180,9 +2269,20 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 			Connection:       connection.kind,
 			PlaintextReason:  connection.plaintextReason,
 			Environment:      convert.ProtoToHostEnvironment(req.Environment),
+			CertificateID:    info.certificateID,
 		}); err != nil {
+			if pass != nil {
+				// The pass this heartbeat reserved did not happen, so the
+				// next heartbeat that shares it makes it.
+				h.mu.Lock()
+				pass.recheckAt = time.Time{}
+				h.mu.Unlock()
+			}
 			return nil, status.Error(codes.Internal, "failed to persist worker heartbeat: "+err.Error())
 		}
+	}
+	if cert != nil {
+		h.observeCertificateHeartbeat(ctx, cert, req, receivedAt, pass)
 	}
 	h.workerNodes.observe(ctx, req.WorkerId, req.Host, req.Labels, receivedAt)
 	if h.dagRunLeaseStore == nil {
@@ -2207,6 +2307,9 @@ func (h *Handler) AckTaskClaim(ctx context.Context, req *coordinatorv1.AckTaskCl
 	}
 	if h.dagRunLeaseStore == nil {
 		return nil, status.Error(codes.FailedPrecondition, "dag-run lease store is not configured")
+	}
+	if resp, err := h.refuseRemovingAcceptance(ctx, req.WorkerId, req.ClaimToken); resp != nil || err != nil {
+		return resp, err
 	}
 
 	claimed, err := h.dispatchTaskStore.GetClaim(ctx, req.ClaimToken)
@@ -2262,13 +2365,27 @@ func (h *Handler) AckTaskClaim(ctx context.Context, req *coordinatorv1.AckTaskCl
 		}
 		return &coordinatorv1.AckTaskClaimResponse{Accepted: false, Error: "attempt already finished or superseded"}, nil
 	}
-	if err := h.attemptOwnership().recordTaskClaim(ctx, task, workerID); err != nil {
+	var certificateID string
+	if cert := h.callerCertificate(ctx); cert != nil {
+		certificateID = cert.Subject.CommonName
+	}
+	if err := h.attemptOwnership().recordTaskClaim(ctx, task, workerID, certificateID); err != nil {
 		if errors.Is(err, dispatch.ErrDAGRunLeaseConflict) {
 			return &coordinatorv1.AckTaskClaimResponse{Accepted: false, Error: "attempt claim conflicts with the active lease"}, nil
 		}
 		return nil, status.Error(codes.Internal, "failed to create run lease: "+err.Error())
 	}
-	if err := h.dispatchTaskStore.DeleteClaim(ctx, req.ClaimToken); err != nil {
+	if err := h.settleAcceptedRun(ctx, task); err != nil {
+		// The lease is the stale-lease check's to end now, so the claim
+		// goes and its expiry never queues the attempt again.
+		if status.Code(err) != codes.Unavailable {
+			h.dropClaim(ctx, req.ClaimToken)
+		}
+		return nil, err
+	}
+	// A refusal of the same claim on another call may have dropped the
+	// claim already; the lease this call wrote stands.
+	if err := h.dispatchTaskStore.DeleteClaim(ctx, req.ClaimToken); err != nil && !errors.Is(err, dispatch.ErrDispatchTaskNotFound) {
 		return nil, status.Error(codes.Internal, "failed to finalize task claim: "+err.Error())
 	}
 
@@ -2583,12 +2700,18 @@ func (h *Handler) listHealthyWorkers(ctx context.Context) ([]dispatch.WorkerHear
 		}
 	}
 
-	now := time.Now().UTC()
+	now := h.clock().UTC()
 	healthy := make([]dispatch.WorkerHeartbeatRecord, 0, len(records))
 	for _, record := range records {
-		if dispatch.WorkerHeartbeatFresh(record, now, h.staleHeartbeatThreshold) {
-			healthy = append(healthy, record)
+		if !dispatch.WorkerHeartbeatFresh(record, now, h.staleHeartbeatThreshold) {
+			continue
 		}
+		// A worker in removal takes no new task, so it cannot take a
+		// dispatch either.
+		if _, removed := h.removals.get(record.CertificateID); record.CertificateID != "" && removed {
+			continue
+		}
+		healthy = append(healthy, record)
 	}
 	return healthy, nil
 }
@@ -4495,8 +4618,20 @@ func (h *Handler) RequestCancel(ctx context.Context, req *coordinatorv1.RequestC
 		tag.DAG(req.DagName),
 		tag.RunID(req.DagRunId),
 	)
+	attempt, err := h.findCancelAttempt(ctx, req)
+	if err != nil {
+		logger.Warn(ctx, "Failed to find DAG run for cancellation", tag.Error(err))
+		return &coordinatorv1.RequestCancelResponse{
+			Accepted: false,
+			Error:    fmt.Sprintf("failed to find DAG run: %v", err),
+		}, nil
+	}
+	return h.cancelAttempt(ctx, attempt), nil
+}
 
-	// Find the attempt (either root or sub-DAG)
+// findCancelAttempt returns the latest attempt of the DAG run that req
+// names, a root run or a sub-DAG run.
+func (h *Handler) findCancelAttempt(ctx context.Context, req *coordinatorv1.RequestCancelRequest) (dagrun.Attempt, error) {
 	var attempt dagrun.Attempt
 	var err error
 
@@ -4512,22 +4647,19 @@ func (h *Handler) RequestCancel(ctx context.Context, req *coordinatorv1.RequestC
 		attempt, err = h.dagRunRepository.FindAttempt(ctx, ref)
 		logger.Info(ctx, "Looking up DAG attempt for cancellation")
 	}
+	return attempt, err
+}
 
-	if err != nil {
-		logger.Warn(ctx, "Failed to find DAG run for cancellation", tag.Error(err))
-		return &coordinatorv1.RequestCancelResponse{
-			Accepted: false,
-			Error:    fmt.Sprintf("failed to find DAG run: %v", err),
-		}, nil
-	}
-
+// cancelAttempt sets the cancel request of attempt, and ends at once an
+// attempt that no worker started.
+func (h *Handler) cancelAttempt(ctx context.Context, attempt dagrun.Attempt) *coordinatorv1.RequestCancelResponse {
 	// Set the abort flag
 	if err := attempt.Abort(ctx); err != nil {
 		logger.Warn(ctx, "Failed to abort DAG run", tag.Error(err))
 		return &coordinatorv1.RequestCancelResponse{
 			Accepted: false,
 			Error:    fmt.Sprintf("failed to abort: %v", err),
-		}, nil
+		}
 	}
 
 	if err := finalizeNotStartedCancellation(ctx, attempt); err != nil {
@@ -4535,13 +4667,13 @@ func (h *Handler) RequestCancel(ctx context.Context, req *coordinatorv1.RequestC
 		return &coordinatorv1.RequestCancelResponse{
 			Accepted: false,
 			Error:    fmt.Sprintf("failed to finalize cancellation: %v", err),
-		}, nil
+		}
 	}
 	h.finalizeAdmissionForAttempt(ctx, attempt)
 	h.dropHeldDispatch(ctx, attempt)
 
 	logger.Info(ctx, "DAG run cancellation requested successfully")
-	return &coordinatorv1.RequestCancelResponse{Accepted: true}, nil
+	return &coordinatorv1.RequestCancelResponse{Accepted: true}
 }
 
 // dropHeldDispatch removes the pending task of a cancelled run that was
