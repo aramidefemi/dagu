@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * Admin reads and changes of worker invites.
+ * Admin reads and changes of worker invites and worker certificates.
  *
  * @module features/workers/hooks
  */
 import { useCallback } from 'react';
 import useSWR, { unstable_serialize, useSWRConfig } from 'swr';
-import { WorkerAccessReason, type components } from '@/api/v1/schema';
+import {
+  WorkerAccessReason,
+  WorkerRemovalRuns,
+  WorkerRemovalState,
+  type components,
+} from '@/api/v1/schema';
 import { useRemoteNode } from '@/contexts/RemoteNodeContext';
 import { useClient } from '@/hooks/api';
 import type { StaticTranslationValues } from '@/i18n/translateStatic';
@@ -181,8 +186,9 @@ export function useWorkerInvites(enabled: boolean) {
 }
 
 /**
- * Deletes invites. The server makes this change on its own coordinators
- * only, never on a remote node, so its audit names the admin who made it.
+ * Deletes invites and removes workers. The server makes these changes on
+ * its own coordinators only, never on a remote node, so its audit names
+ * the admin who made them.
  */
 export function useWorkerActions() {
   const client = useClient();
@@ -201,6 +207,16 @@ export function useWorkerActions() {
     [mutate]
   );
 
+  // Reads the page's workers list again once the tab shows, so a change
+  // shows also while the page's auto refresh is off.
+  const rereadWorkers = useCallback(
+    () =>
+      whenVisible(
+        () => void mutate((key) => Array.isArray(key) && key[1] === '/workers')
+      ),
+    [mutate]
+  );
+
   const deleteInvite = useCallback(
     async (inviteId: string) => {
       const { error, response } = await client.DELETE(
@@ -212,7 +228,29 @@ export function useWorkerActions() {
     [client]
   );
 
-  return { deleteInvite, rereadInvites };
+  const removeWorker = useCallback(
+    async (
+      worker: { id: string; certificateId: string },
+      runs: WorkerRemovalRuns
+    ): Promise<WorkerRemovalState> => {
+      // The certificate the admin confirmed: a worker that joined again with
+      // another one answers 409 instead of being removed.
+      const { data, error, response } = await client.DELETE(
+        '/workers/{workerId}/certificate',
+        {
+          params: {
+            path: { workerId: worker.id },
+            query: { certificateId: worker.certificateId, runs },
+          },
+        }
+      );
+      if (!response.ok || !data) throw requestError(response.status, error);
+      return data.state;
+    },
+    [client]
+  );
+
+  return { deleteInvite, removeWorker, rereadInvites, rereadWorkers };
 }
 
 // Only a 409 and a 503 carry a worker access reason (Spec 108); the
