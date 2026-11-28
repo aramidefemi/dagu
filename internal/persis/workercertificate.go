@@ -56,6 +56,13 @@ type WorkerCertificateStore interface {
 	// caller can tell a reported change that is still to be written.
 	RecordHeartbeat(ctx context.Context, cert WorkerCertificate) (WorkerCertificate, error)
 
+	// MarkRemoving moves an active certificate to removing at at, naming
+	// workerID as the worker that holds it. A removing certificate keeps the
+	// time it became removing and takes workerID, and a revoked one stays
+	// as it is. It returns the record as stored, or
+	// [ErrWorkerCertificateNotFound].
+	MarkRemoving(ctx context.Context, id, workerID string, at time.Time) (WorkerCertificate, error)
+
 	// SetState moves the certificate to state and returns the record as
 	// stored. States only move forward, from active to removing to revoked;
 	// setting the current state changes nothing. It returns
@@ -91,6 +98,8 @@ type WorkerCertificate struct {
 	CreatedAt time.Time
 	// LastHeartbeatAt is zero before the first recorded heartbeat.
 	LastHeartbeatAt time.Time
+	// RemovingAt is when the certificate became removing, or zero.
+	RemovingAt time.Time
 }
 
 // WorkerCertificateRemoval is a certificate in state removing or revoked.
@@ -102,7 +111,8 @@ type WorkerCertificateRemoval struct {
 	// WorkerID is the certificate's [WorkerCertificate.WorkerID].
 	WorkerID string
 	// WorkerIDs is the certificate's [WorkerCertificate.WorkerIDs].
-	WorkerIDs []string
+	WorkerIDs  []string
+	RemovingAt time.Time
 }
 
 // WorkerCertificateState is where a certificate is in its removal.

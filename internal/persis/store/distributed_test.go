@@ -100,6 +100,49 @@ func TestDAGRunLeaseStore_PreservesBundleDigest(t *testing.T) {
 	require.ErrorIs(t, s.Upsert(ctx, conflict), dispatch.ErrDAGRunLeaseConflict)
 }
 
+// A lease keeps the certificate it was accepted with when a later write
+// names none, as a refresh from a run's status does, and refuses another.
+// A reader that predates the field decodes the lease and ignores it.
+func TestDAGRunLeaseStore_PreservesCertificateID(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	s := store.NewDAGRunLeaseStore(testutil.NewMemoryBackend().Collection("dag_run_leases"))
+	initial := dispatch.DAGRunLease{AttemptKey: "attempt-key", WorkerID: "worker-1", CertificateID: "cert-a"}
+	require.NoError(t, s.Upsert(ctx, initial))
+
+	refresh := initial
+	refresh.CertificateID = ""
+	refresh.LastHeartbeatAt = time.Now().UTC().UnixMilli()
+	require.NoError(t, s.Upsert(ctx, refresh))
+	lease, err := s.Get(ctx, initial.AttemptKey)
+	require.NoError(t, err)
+	assert.Equal(t, "cert-a", lease.CertificateID)
+
+	conflict := initial
+	conflict.CertificateID = "cert-b"
+	require.ErrorIs(t, s.Upsert(ctx, conflict), dispatch.ErrDAGRunLeaseConflict)
+
+	// A lease first written without a certificate takes the one a later
+	// write names.
+	unnamed := dispatch.DAGRunLease{AttemptKey: "attempt-key-2", WorkerID: "worker-1"}
+	require.NoError(t, s.Upsert(ctx, unnamed))
+	unnamed.CertificateID = "cert-a"
+	require.NoError(t, s.Upsert(ctx, unnamed))
+	named, err := s.Get(ctx, unnamed.AttemptKey)
+	require.NoError(t, err)
+	assert.Equal(t, "cert-a", named.CertificateID)
+
+	var older struct {
+		AttemptKey string `json:"attemptKey"`
+		WorkerID   string `json:"workerId"`
+	}
+	data, err := json.Marshal(lease)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &older))
+	assert.Equal(t, initial.WorkerID, older.WorkerID)
+}
+
 func TestDAGRunLeaseStore_PinsProfileName(t *testing.T) {
 	t.Parallel()
 

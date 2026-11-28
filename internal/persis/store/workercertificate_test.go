@@ -115,7 +115,9 @@ func TestWorkerCertificateStore_ListRemovals(t *testing.T) {
 	for _, id := range []string{"active", "removing", "revoked"} {
 		createCertificate(t, s, workerCertificate(id))
 	}
-	setState(t, s, "removing", persis.WorkerCertificateRemoving)
+	removingAt := enrolledAt.Add(time.Hour)
+	_, err := s.MarkRemoving(ctx, "removing", "worker-removing", removingAt)
+	require.NoError(t, err)
 	setState(t, s, "revoked", persis.WorkerCertificateRevoked)
 
 	removals, err := s.ListRemovals(ctx)
@@ -123,13 +125,81 @@ func TestWorkerCertificateStore_ListRemovals(t *testing.T) {
 	assert.ElementsMatch(t, []persis.WorkerCertificateRemoval{
 		{
 			ID: "removing", KeyFingerprint: workerCertificate("removing").KeyFingerprint, State: persis.WorkerCertificateRemoving,
-			WorkerID: "worker-removing", WorkerIDs: []string{"worker-removing"},
+			WorkerID: "worker-removing", WorkerIDs: []string{"worker-removing"}, RemovingAt: removingAt,
 		},
 		{
 			ID: "revoked", KeyFingerprint: workerCertificate("revoked").KeyFingerprint, State: persis.WorkerCertificateRevoked,
 			WorkerID: "worker-revoked", WorkerIDs: []string{"worker-revoked"},
 		},
 	}, removals)
+}
+
+// A removal keeps the time the certificate became removing, names the
+// worker it was given, and leaves a revoked certificate as it is.
+func TestWorkerCertificateStore_MarkRemoving(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := newWorkerCertificateStore(t)
+	createCertificate(t, s, workerCertificate("cert-1"))
+	first := enrolledAt.Add(time.Hour)
+	later := first.Add(time.Minute)
+
+	finish, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", first)
+	require.NoError(t, err)
+	assert.Equal(t, persis.WorkerCertificateRemoving, finish.State)
+	assert.Equal(t, "worker-restarted", finish.WorkerID)
+	assert.True(t, finish.RemovingAt.Equal(first))
+
+	again, err := s.MarkRemoving(ctx, "cert-1", "worker-restarted", later)
+	require.NoError(t, err)
+	assert.True(t, again.RemovingAt.Equal(first), "a later removal keeps the first time")
+	assert.Equal(t, again, getCertificate(t, s, "cert-1"))
+
+	revoked := setState(t, s, "cert-1", persis.WorkerCertificateRevoked)
+	assert.True(t, revoked.RemovingAt.Equal(first), "revocation keeps the removal times")
+	got, err := s.MarkRemoving(ctx, "cert-1", "worker-other", later.Add(time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, revoked, got)
+
+	_, err = s.MarkRemoving(ctx, "missing", "worker-restarted", later)
+	assert.ErrorIs(t, err, persis.ErrWorkerCertificateNotFound)
+}
+
+// A removal that names a worker the newer heartbeat already carries still
+// writes it to the removal record, which ListRemovals reads.
+func TestWorkerCertificateStore_MarkRemovingNamesHeartbeatWorker(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _ := newWorkerCertificateStore(t)
+	createCertificate(t, s, workerCertificate("cert-1"))
+	removingAt := enrolledAt.Add(time.Hour)
+	_, err := s.MarkRemoving(ctx, "cert-1", "worker-a", removingAt)
+	require.NoError(t, err)
+	beat := workerCertificate("cert-1")
+	beat.WorkerID = "worker-b"
+	beat.LastHeartbeatAt = removingAt.Add(25 * time.Hour)
+	recordHeartbeat(t, s, beat)
+
+	named := func() string {
+		removals, err := s.ListRemovals(ctx)
+		require.NoError(t, err)
+		require.Len(t, removals, 1)
+		return removals[0].WorkerID
+	}
+	got, err := s.MarkRemoving(ctx, "cert-1", "worker-b", removingAt.Add(26*time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, "worker-b", got.WorkerID)
+	assert.Equal(t, "worker-b", named())
+
+	// The removal named worker-b. A later removal for worker-b keeps
+	// worker-b while the newer heartbeat names worker-c.
+	beat.WorkerID = "worker-c"
+	beat.LastHeartbeatAt = removingAt.Add(77 * time.Hour)
+	recordHeartbeat(t, s, beat)
+	got, err = s.MarkRemoving(ctx, "cert-1", "worker-b", removingAt.Add(78*time.Hour))
+	require.NoError(t, err)
+	assert.Equal(t, "worker-b", got.WorkerID, "a call that writes nothing returns the named worker")
+	assert.Equal(t, "worker-b", named())
 }
 
 // A removal that cannot be read fails the read, so a revoked certificate is

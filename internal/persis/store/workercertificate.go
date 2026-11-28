@@ -45,7 +45,8 @@ type workerCertificateStoredRecord struct {
 
 type workerCertificateRemovalStoredRecord struct {
 	workerCertificateStoredRecord
-	State persis.WorkerCertificateState `json:"state"`
+	State      persis.WorkerCertificateState `json:"state"`
+	RemovingAt time.Time                     `json:"removing_at,omitzero"`
 }
 
 const (
@@ -185,7 +186,12 @@ func (s *WorkerCertificateStore) ListRemovals(ctx context.Context) ([]persis.Wor
 	removals := make([]persis.WorkerCertificateRemoval, 0, len(removed))
 	for _, cert := range removed {
 		removals = append(removals, persis.WorkerCertificateRemoval{
-			ID: cert.ID, KeyFingerprint: cert.KeyFingerprint, State: cert.State, WorkerID: cert.WorkerID, WorkerIDs: cert.WorkerIDs,
+			ID:             cert.ID,
+			KeyFingerprint: cert.KeyFingerprint,
+			State:          cert.State,
+			WorkerID:       cert.WorkerID,
+			WorkerIDs:      cert.WorkerIDs,
+			RemovingAt:     cert.RemovingAt,
 		})
 	}
 	return removals, nil
@@ -305,6 +311,57 @@ func joinWorkerID(ids []string, id string) []string {
 		joined = joined[extra:]
 	}
 	return joined
+}
+
+func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, at time.Time) (persis.WorkerCertificate, error) {
+	var result persis.WorkerCertificate
+	err := retryConflict(ctx, func(ctx context.Context) error {
+		cert, current, err := s.load(ctx, id)
+		if err != nil {
+			return err
+		}
+		result = cert
+		if cert.State == persis.WorkerCertificateRevoked {
+			return nil
+		}
+		changed := false
+		if cert.State == persis.WorkerCertificateActive {
+			cert.State = persis.WorkerCertificateRemoving
+			cert.RemovingAt = at
+			changed = true
+		}
+		// The removal record, not the newer heartbeat that load merges in,
+		// is what ListRemovals reads, so the stored ID decides.
+		storedWorkerID := cert.WorkerID
+		if current != nil {
+			if removed, err := decodeWorkerCertificateRemoval(current); err == nil {
+				storedWorkerID = removed.WorkerID
+			}
+		}
+		if workerID != storedWorkerID {
+			changed = true
+		}
+		cert.WorkerID = workerID
+		if known := knownWorkerIDs(cert); !slices.Contains(known, workerID) {
+			cert.WorkerIDs = joinWorkerID(known, workerID)
+			changed = true
+		}
+		// Unchanged, cert is the record as stored, with the worker ID of
+		// the removal record rather than of a newer heartbeat.
+		result = cert
+		if !changed {
+			return nil
+		}
+		rec, err := encodeWorkerCertificateRemoval(cert)
+		if err != nil {
+			return err
+		}
+		return createOrSwap(ctx, s.col, current, rec)
+	})
+	if err != nil {
+		return persis.WorkerCertificate{}, err
+	}
+	return result, nil
 }
 
 func (s *WorkerCertificateStore) SetState(ctx context.Context, id string, state persis.WorkerCertificateState) (persis.WorkerCertificate, error) {
@@ -472,6 +529,7 @@ func encodeWorkerCertificateRemoval(cert persis.WorkerCertificate) (*persis.Reco
 	data, err := persis.Encode(workerCertificateRemovalStoredRecord{
 		workerCertificateStoredRecord: storedWorkerCertificate(cert),
 		State:                         cert.State,
+		RemovingAt:                    cert.RemovingAt.UTC(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("worker certificate store: encode removal of %q: %w", cert.ID, err)
@@ -488,5 +546,7 @@ func decodeWorkerCertificateRemoval(rec *persis.Record) (persis.WorkerCertificat
 	if rank := workerCertificateStateRank[payload.State]; payload.ID == "" || rank == 0 {
 		return persis.WorkerCertificate{}, fmt.Errorf("worker certificate store: record %q is not a removal", rec.ID)
 	}
-	return payload.certificate(payload.State), nil
+	cert := payload.certificate(payload.State)
+	cert.RemovingAt = payload.RemovingAt
+	return cert, nil
 }

@@ -267,8 +267,12 @@ type DAGRunLease struct {
 	Owner                 CoordinatorEndpoint `json:"owner"`
 	ClaimToken            string              `json:"claimToken,omitempty"`
 	WorkspaceBundleDigest string              `json:"workspaceBundleDigest,omitempty"`
-	ClaimedAt             int64               `json:"claimedAt"`
-	LastHeartbeatAt       int64               `json:"lastHeartbeatAt"`
+	// CertificateID is the worker certificate the claim was accepted with,
+	// or empty for a worker on the peer token or a lease that a
+	// coordinator predating it wrote.
+	CertificateID   string `json:"certificateId,omitempty"`
+	ClaimedAt       int64  `json:"claimedAt"`
+	LastHeartbeatAt int64  `json:"lastHeartbeatAt"`
 }
 
 // MatchesClaim reports whether the lease identifies the worker claim.
