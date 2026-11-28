@@ -8,6 +8,8 @@ export const addWorkerMessages = defineMessages({
   en: {
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.",
+    'Diagnostic command copied': 'Diagnostic command copied',
+    'Command copied': 'Command copied',
     "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.",
     'Copy the diagnostic command': 'Copy the diagnostic command',
@@ -168,6 +170,8 @@ export const addWorkerMessages = defineMessages({
   'zh-CN': {
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       '输入协调器 Service 的地址和端口。其他命名空间中的 Worker 需要使用带命名空间的名称，例如 dagu-coordinator.<namespace>.svc:50055。',
+    'Diagnostic command copied': '诊断命令已复制',
+    'Command copied': '命令已复制',
     "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       '与协调器位于同一命名空间的 Worker 可以使用下面 Service 的短名称。其他命名空间中的 Worker 需要使用带命名空间的名称，例如 dagu-coordinator.<namespace>.svc:50055。',
     'Copy the diagnostic command': '复制诊断命令',
@@ -326,6 +330,8 @@ export const addWorkerMessages = defineMessages({
   ja: {
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'コーディネーター Service のアドレスとポートを入力してください。別の名前空間のワーカーには、dagu-coordinator.<namespace>.svc:50055 のような名前空間付きの名前が必要です。',
+    'Diagnostic command copied': '診断コマンドをコピーしました',
+    'Command copied': 'コマンドをコピーしました',
     "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'コーディネーターと同じ名前空間のワーカーは、下の Service の短い名前を使えます。別の名前空間のワーカーには、dagu-coordinator.<namespace>.svc:50055 のような名前空間付きの名前が必要です。',
     'Copy the diagnostic command': '診断コマンドをコピー',
@@ -488,6 +494,8 @@ export const addWorkerMessages = defineMessages({
   de: {
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Geben Sie Adresse und Port des Koordinator-Service ein. Worker in einem anderen Namespace brauchen seinen Namen mit Namespace, etwa dagu-coordinator.<namespace>.svc:50055.',
+    'Diagnostic command copied': 'Diagnosebefehl kopiert',
+    'Command copied': 'Befehl kopiert',
     "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Worker im Namespace des Koordinators können den kurzen Namen des Service unten verwenden. Worker in einem anderen Namespace brauchen seinen Namen mit Namespace, etwa dagu-coordinator.<namespace>.svc:50055.',
     'Copy the diagnostic command': 'Diagnosebefehl kopieren',
@@ -656,6 +664,8 @@ export const addWorkerMessages = defineMessages({
   fr: {
     "Enter the coordinator Service's address and port. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Saisissez l’adresse et le port du Service du coordinateur. Les workers d’un autre espace de noms ont besoin de son nom qualifié par l’espace de noms, par exemple dagu-coordinator.<namespace>.svc:50055.',
+    'Diagnostic command copied': 'Commande de diagnostic copiée',
+    'Command copied': 'Commande copiée',
     "Workers in the coordinator's namespace can use the Service's short name below. Workers in another namespace need its namespace-qualified name, such as dagu-coordinator.<namespace>.svc:50055.":
       'Les workers de l’espace de noms du coordinateur peuvent utiliser le nom court du Service ci-dessous. Les workers d’un autre espace de noms ont besoin de son nom qualifié par l’espace de noms, par exemple dagu-coordinator.<namespace>.svc:50055.',
     'Copy the diagnostic command': 'Copier la commande de diagnostic',
