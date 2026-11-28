@@ -750,14 +750,11 @@ or `stop`:
     task refused before its lease was written returns to the queue then.
   - One exception: a retry of an acceptance whose claim already has its
     lease, written before the removal, goes on as the first acceptance
-    did, so the run it holds is waited for. A retry is refused when the
-    attempt has ended meanwhile, as one that a removal with `stop` ended
-    before it started, also once the claim is gone.
+    did, so the run it holds is waited for.
   - An acceptance that read `active` just before the removal was stored
     creates its lease, so the removal waits for that run like the others.
     The coordinator reads the certificate again after it creates the lease.
-    When it finds the certificate `revoked`, or a removal with `stop` that
-    ended the attempt before it started, it refuses the call. A lease is
+    When it finds the certificate `revoked`, it refuses the call. A lease is
     never withdrawn once written, since a retry of the same claim may own
     it, so such a run ends through the stale-lease check.
   - Calls for the runs the worker already holds keep working.
@@ -767,13 +764,17 @@ or `stop`:
     with, and keeps the one it was written with, none included. A task the
     worker never accepted returns to the queue when its claim expires. A
     task whose acceptance was refused after its lease was written does not:
-    its claim is dropped, and it ends through the stale-lease check.
+    its claim is dropped, and it ends through the stale-lease check. A
+    claim that expires while its attempt has the lease the claim's
+    acceptance wrote is dropped too, without the task returning to the
+    queue.
   - The certificate is held by the worker the removal names and by each
     worker whose fresh heartbeat carries it, so a worker ID that changes at
     a restart is still waited for.
   - The certificate is revoked when no worker that holds it holds a task, at
-    least 30 seconds after the store wrote the certificate `removing`, or
-    when no worker that holds it has a fresh heartbeat.
+    least 30 seconds after the coordinator knows the store wrote the
+    certificate `removing`, from the write's return or its own first read of
+    the state, or when no worker that holds it has a fresh heartbeat.
   - The state survives a coordinator restart.
   - Every coordinator sees `removing` at its next successful reread,
     within 30 seconds while rereads succeed, and gives the worker no task
@@ -785,29 +786,35 @@ or `stop`:
   reread that succeeds. Until then, the worker's calls to it for the runs
   it held keep working, and it accepts no new task there, since the
   acceptance reads the store.
-- With `stop`, the coordinator tries the existing cancel request for each
-  run, also a run whose acceptance was under way when the removal began:
-  after a coordinator creates a task's lease, it reads the certificate's
-  state again and sends the cancel request when a removal with `stop` began,
-  and refuses the acceptance when that request ended the attempt. The
-  certificate is revoked when the runs end, but not before 30 seconds in
-  `removing`, when no worker that holds it has a fresh heartbeat, or 2
-  minutes after the removal with `stop` was stored, whichever comes first.
-  Each reread tries the cancel requests again for the runs still held, and
-  once more before the certificate is revoked, so a run an earlier pass
-  missed can get one too. A pass that cannot list the heartbeats and leases
-  sends none, and a removal past its 2-minute wait is revoked then all the
-  same, also when the reread of the removals fails, while runs may still
-  hold their leases. Runs without a final status by then are left to the
-  stale-lease check.
+- With `stop`, the coordinator requests the cancellation of each run, also
+  a run whose acceptance was under way when the removal began: after a
+  coordinator creates a task's lease, it reads the certificate's state
+  again and sends the request when a removal with `stop` began, and the
+  acceptance stands. The request marks the attempt for cancellation; the
+  worker that holds the lease learns of it from its heartbeat and ends the
+  run. The coordinator does not end the attempt itself, so a cancellation
+  never races an acceptance of the attempt. The certificate is revoked
+  when the runs end, but not before 30 seconds in `removing`, when no
+  worker that holds it has a fresh heartbeat, or 2 minutes after the
+  removal with `stop` was stored, whichever comes first. At the 2-minute
+  mark the certificate is revoked first, whatever the cancel requests did,
+  and each removal is revoked on its own, so one that fails to revoke
+  holds up no other. Each reread sends the requests again for the runs
+  still held while the removal waits, so a run an earlier pass missed can
+  get one too. A pass that cannot list the leases sends none, and a
+  removal past its 2-minute wait is revoked then all the same, also when
+  the reread of the removals fails, while runs may still hold their
+  leases. Runs without a final status by then are left to the stale-lease
+  check.
 - A stop cancels only the attempts whose lease names the removed
-  certificate, whatever a heartbeat reports. A lease of another
-  certificate is never canceled, and neither is a lease that names no
-  certificate, that of a worker on the peer token or one written by a
-  coordinator that predates the field, nor an attempt without a lease.
-  After the revocation, such a run ends through the stale-lease check.
-  Only the attempt that the lease names is canceled, not a newer attempt
-  of the same run.
+  certificate, whatever a heartbeat reports. A lease of another certificate
+  is never canceled, and neither is a lease that names no certificate, that
+  of a worker on the peer token or one written by a coordinator that
+  predates the field, nor an attempt without a lease. Such a run goes on
+  while its worker reports it; it ends through the stale-lease check only
+  when its worker stops reporting, as a revoked worker does. Only the
+  attempt that the lease names is canceled, not a newer attempt of the same
+  run.
 - A removal with `stop` of a worker in `removing` cancels its runs as above.
 - A removal that names a worker ID whose heartbeat is stale, while a worker
   under another ID connects with the same certificate, as after a restart,

@@ -79,6 +79,10 @@ type workerRemovals struct {
 	// settledAt holds when a heartbeat last settled each removing
 	// certificate. An entry goes when its certificate is revoked.
 	settledAt map[string]time.Time
+	// removingSeen holds when this coordinator first knew each certificate
+	// to be removing in the store, from which it counts the minimum wait.
+	// An entry goes when its certificate is revoked.
+	removingSeen map[string]time.Time
 }
 
 // load adds removals, a complete read of the certificates in removal, to
@@ -114,8 +118,26 @@ func (r *workerRemovals) addLocked(removals []persis.WorkerCertificateRemoval) {
 		r.byID[removal.ID] = removal
 		if removal.State == persis.WorkerCertificateRevoked {
 			delete(r.settledAt, removal.ID)
+			delete(r.removingSeen, removal.ID)
 		}
 	}
+}
+
+// removingSince returns when this coordinator first knew the certificate id
+// to be removing, at now when this is the first time. The time comes after
+// the store wrote the state, however long the write took, so the minimum
+// wait never starts before the removal is visible.
+func (r *workerRemovals) removingSince(id string, now time.Time) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if seen, ok := r.removingSeen[id]; ok {
+		return seen
+	}
+	if r.removingSeen == nil {
+		r.removingSeen = make(map[string]time.Time)
+	}
+	r.removingSeen[id] = now
+	return now
 }
 
 // settleDue reports whether a heartbeat may settle the removal of the
@@ -197,12 +219,12 @@ func (h *Handler) RemoveWorker(ctx context.Context, req *coordinatorv1.RemoveWor
 	if !connected {
 		return h.revokeWorker(ctx, req.WorkerId, hb, now)
 	}
-	return h.startRemoval(ctx, hb.CertificateID, req.WorkerId, now)
+	return h.startRemoval(ctx, hb.CertificateID, req.WorkerId)
 }
 
 // startRemoval marks the certificate certID removing for the connected
 // worker workerID.
-func (h *Handler) startRemoval(ctx context.Context, certID, workerID string, now time.Time) (*coordinatorv1.RemoveWorkerResponse, error) {
+func (h *Handler) startRemoval(ctx context.Context, certID, workerID string) (*coordinatorv1.RemoveWorkerResponse, error) {
 	// The removal names the worker as it connects now: a worker ID that
 	// changed at a restart may not have reached the record yet.
 	cert, err := h.workerCertificates.MarkRemoving(ctx, certID, workerID, h.clock)
@@ -217,6 +239,10 @@ func (h *Handler) startRemoval(ctx context.Context, certID, workerID string, now
 		return nil, status.Error(codes.Internal, "failed to remove the worker")
 	}
 	h.removals.apply(removalOf(cert))
+	if cert.State == persis.WorkerCertificateRemoving {
+		// The write has returned, so the state is in the store.
+		h.removals.removingSince(cert.ID, h.clock())
+	}
 	resp := &coordinatorv1.RemoveWorkerResponse{
 		State:          coordinatorv1.WorkerRemovalState_WORKER_REMOVAL_STATE_REMOVING,
 		CertificateIds: []string{cert.ID},
@@ -278,7 +304,7 @@ func (h *Handler) revokeWorker(ctx context.Context, workerID string, hb *dispatc
 		if !ok {
 			continue
 		}
-		removing, err := h.startRemoval(ctx, cert.ID, holder, now)
+		removing, err := h.startRemoval(ctx, cert.ID, holder)
 		if err != nil {
 			return nil, err
 		}
@@ -513,7 +539,7 @@ func (h *Handler) settleRemovals(ctx context.Context, removing []persis.WorkerCe
 // changes during the removal is still waited for.
 func (h *Handler) removalDue(removal persis.WorkerCertificateRemoval, presence []dispatch.WorkerHeartbeatRecord, leases []dispatch.DAGRunLease, now time.Time) bool {
 	return len(h.removalHolders(removal, presence, now)) == 0 ||
-		(now.Sub(removal.RemovingAt) >= removingMinimum && len(h.heldRunsOf(removal, presence, leases, now)) == 0)
+		(now.Sub(h.removals.removingSince(removal.ID, now)) >= removingMinimum && len(h.heldRunsOf(removal, presence, leases, now)) == 0)
 }
 
 // removalHolders returns the fresh heartbeats of the workers that hold the
@@ -579,7 +605,7 @@ func (h *Handler) observeCertificateHeartbeat(ctx context.Context, cert *x509.Ce
 	}
 	// The bound keeps a revocation that keeps failing from being retried
 	// at every heartbeat.
-	idle := len(req.GetStats().GetRunningTasks()) == 0 && at.Sub(removal.RemovingAt) >= removingMinimum
+	idle := len(req.GetStats().GetRunningTasks()) == 0 && at.Sub(h.removals.removingSince(certID, at)) >= removingMinimum
 	if idle && h.removals.settleDue(certID, at) {
 		h.settleRemovals(ctx, []persis.WorkerCertificateRemoval{removal}, at)
 	}

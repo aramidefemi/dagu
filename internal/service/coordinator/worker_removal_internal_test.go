@@ -27,6 +27,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
+	"github.com/dagucloud/dagu/v2/internal/persis/file"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
 	"github.com/dagucloud/dagu/v2/internal/persis/testutil"
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
@@ -1466,30 +1467,84 @@ func TestDispatchToNodeWithUnreadableCertificate(t *testing.T) {
 	assert.Nil(t, f.runs.attempts["run-bound"], "nothing is created when refused")
 }
 
-// slowMarkRemoving moves the clock on before the removal is written, as a
-// slow store does.
-type slowMarkRemoving struct {
+// An acceptance writes the task's lease, and its second certificate read
+// fails, so the claim stays. The certificate is revoked, the retry is
+// refused, and the claim expires. Another worker's poll does not get the
+// task, since the lease owns the attempt now (Spec 108 §Removal).
+func TestClaimNotReissuedAfterLeasedRefusal(t *testing.T) {
+	f := newRemovalFixture(t)
+	baseDir := t.TempDir()
+	f.dispatches = store.NewDispatchTaskStore(file.NewCollection(baseDir),
+		store.WithDispatchAdmissionLiveness(f.leases, newTestActiveDistributedRunStore(baseDir)),
+		store.WithDispatchReservationTTL(50*time.Millisecond))
+	f.h.dispatchTaskStore = f.dispatches
+	w := f.enroll(t, "worker-a")
+	f.heartbeat(t, f.h, w)
+	require.NoError(t, f.dispatches.Enqueue(t.Context(), &dispatch.DispatchTask{
+		DAGRunID: "run-3", Target: "dag", AttemptID: "attempt-1", AttemptKey: attemptKeyOf("run-3"),
+	}))
+	task, err := f.poll(t, f.h, w)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	req := &coordinatorv1.AckTaskClaimRequest{WorkerId: w.id, ClaimToken: task.ClaimToken, AttemptKey: task.AttemptKey}
+	f.h.workerCertificates = &failNthGet{WorkerCertificateStore: f.certs, n: 2}
+	_, err = f.h.AckTaskClaim(w.ctx, req)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = f.certs.SetState(t.Context(), w.certID, persis.WorkerCertificateRevoked)
+	require.NoError(t, err)
+	_, err = f.h.AckTaskClaim(w.ctx, req)
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	time.Sleep(100 * time.Millisecond)
+	other, err := f.poll(t, f.h, f.enroll(t, "worker-b"))
+	require.NoError(t, err)
+	assert.Nil(t, other, "the leased attempt does not go to another worker")
+	_, err = f.leases.Get(t.Context(), task.AttemptKey)
+	assert.NoError(t, err, "the lease stays for the stale-lease check")
+}
+
+// slowCommit lets the clock move on between the time a removal's write
+// takes and the write's commit, as a slow store does.
+type slowCommit struct {
 	persis.WorkerCertificateStore
 	delay func()
 }
 
-func (s slowMarkRemoving) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (persis.WorkerCertificate, error) {
-	s.delay()
-	return s.WorkerCertificateStore.MarkRemoving(ctx, id, workerID, now)
+func (s slowCommit) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (persis.WorkerCertificate, error) {
+	return s.WorkerCertificateStore.MarkRemoving(ctx, id, workerID, func() time.Time {
+		at := now()
+		s.delay()
+		return at
+	})
 }
 
-// The removal's write takes longer than the minimum wait. The wait counts
-// from the write, so the worker's next idle heartbeat does not revoke it
-// (Spec 108 §Removal).
-func TestRemovingMinimumStartsAtWrite(t *testing.T) {
+// The removal's write commits longer than the minimum wait after it took
+// its time. The wait counts from when the write returned, so the worker's
+// next idle heartbeat does not revoke it (Spec 108 §Removal).
+func TestRemovingMinimumStartsAtCommit(t *testing.T) {
 	f := newRemovalFixture(t)
 	w := f.enroll(t, "worker-a")
 	f.heartbeat(t, f.h, w)
-	f.h.workerCertificates = slowMarkRemoving{WorkerCertificateStore: f.certs, delay: func() {
+	f.h.workerCertificates = slowCommit{WorkerCertificateStore: f.certs, delay: func() {
 		f.now = f.now.Add(removingMinimum + time.Second)
 	}}
 
 	f.remove(t, w)
 	f.heartbeat(t, f.h, w)
 	assert.Equal(t, persis.WorkerCertificateRemoving, f.state(t, w))
+}
+
+// A run that declares connections is bound to a removing worker that
+// cannot take them. The dispatch says the worker is being removed, as it
+// does for any run bound to it (Spec 108 §Removal).
+func TestDispatchToRemovingNodeWithoutConnections(t *testing.T) {
+	f, certs := removalDispatchFixture(t)
+	_, err := certs.MarkRemoving(t.Context(), "cert-1", "node-a", time.Now)
+	require.NoError(t, err)
+	task := boundRepeatTask("run-bound")
+	task.Definition = "steps:\n  - name: read\n    action: mcp.call\n    with: {connection: work, tool: search}\n"
+
+	_, err = f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: task})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Equal(t, `worker node "node-a" is being removed`, status.Convert(err).Message())
 }

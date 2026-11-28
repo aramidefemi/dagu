@@ -735,10 +735,10 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 	// A run bound to a worker node fails at once while its worker is offline,
 	// in removal, or too old for the run's connections, rather than waiting
 	// for it (RFC 013 §Matching).
-	// The removal state is read from the store, since this coordinator's
-	// copy may not hold another coordinator's removal yet. A repeat of a
-	// dispatch admitted before the removal still goes through.
-	if req.Task.BoundNode != "" && !errors.Is(shortfall, errNoConnectionWorkers) {
+	// The removal state comes first and is read from the store, since this
+	// coordinator's copy may not hold another coordinator's removal yet. A
+	// repeat of a dispatch admitted before the removal still goes through.
+	if req.Task.BoundNode != "" {
 		removing, err := h.workerInRemoval(ctx, req.Task.TargetWorkerId)
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, "failed to read the worker's removal state; try again")
