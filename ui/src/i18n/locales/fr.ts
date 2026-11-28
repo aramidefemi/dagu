@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { backfillMessages } from '@/features/backfills/messages';
+import { addWorkerMessages } from '@/features/workers/add-worker/messages';
 import { workspaceMessages } from '@/features/workflow-workspace/messages';
 import { inventoryMessages } from '@/pages/nodes/inventories/messages';
 import { nodeTestMessages, workerNodeMessages } from '@/pages/nodes/messages';
@@ -3467,6 +3468,7 @@ export const baseFrench = {
 export const french = {
   ...workspaceMessages.fr,
   ...backfillMessages.fr,
+  ...addWorkerMessages.fr,
   ...nodeTestMessages.fr,
   ...workerNodeMessages.fr,
   ...inventoryMessages.fr,
