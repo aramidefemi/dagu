@@ -20,10 +20,6 @@ func RestoreDAGFromStatusForTest(ctx context.Context, dag *ir.DAG, status *ir.DA
 
 var WorkerFlagsForTest = workerFlags
 
-// PrintWorkerCheckForTest prints what dagu worker --check found at one
-// coordinator.
-var PrintWorkerCheckForTest = printWorkerCheck
-
 // EgressProxyForTest returns the egress-proxy command on the given listen and
 // dial functions.
 func EgressProxyForTest(listen func(network, address string) (net.Listener, error), dial egress.DialFunc) *cobra.Command {
