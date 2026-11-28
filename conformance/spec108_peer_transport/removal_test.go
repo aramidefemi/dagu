@@ -4,6 +4,7 @@
 package spec108_peer_transport_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -82,4 +84,87 @@ func TestRemoveWorker(t *testing.T) {
 	_, err = worker.GetWorkers(callContext(t), &coordinatorv1.GetWorkersRequest{}, grpc.WaitForReady(true))
 	assert.Equal(t, codes.Unauthenticated, status.Code(err), "%v", err)
 	assert.Equal(t, removed, status.Convert(err).Message())
+}
+
+// connectedWorker is a worker enrolled on its own coordinator, as a gRPC
+// client on the worker certificate, with the coordinator's admin client.
+type connectedWorker struct {
+	admin, worker coordinatorv1.CoordinatorServiceClient
+	tokenCtx      context.Context
+}
+
+func startConnectedWorker(t *testing.T) connectedWorker {
+	t.Helper()
+	dagu := harness.NewRunner(t)
+	peer := newPeerFixture(t, dagu)
+	addr := serveCoordinator(t, dagu, peer.env, servingBuiltinTLS)
+	admin := coordinatorv1.NewCoordinatorServiceClient(dialCoordinator(t, addr, peer.builtinTLS()))
+	tokenCtx := metadata.AppendToOutgoingContext(t.Context(), "dagu-peer-token", peer.token)
+	created, err := admin.CreateInvite(tokenCtx, &coordinatorv1.CreateInviteRequest{Reusable: true}, grpc.WaitForReady(true))
+	require.NoError(t, err)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	require.NoError(t, err)
+	enrolled, err := admin.Enroll(callContext(t), &coordinatorv1.EnrollRequest{
+		Invite: created.Invite, Csr: csr, WorkerId: "worker-1", Host: "host-a", KeepsCertificate: true,
+	})
+	require.NoError(t, err)
+	worker := coordinatorv1.NewCoordinatorServiceClient(dialCoordinator(t, addr, credentials.NewTLS(&tls.Config{
+		RootCAs:      peer.roots,
+		ServerName:   coordinatorCertName,
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{enrolled.Certificate}, PrivateKey: key}},
+	})))
+	return connectedWorker{admin: admin, worker: worker, tokenCtx: tokenCtx}
+}
+
+// heartbeat sends the worker's heartbeat, listing the runs runIDs.
+func (w connectedWorker) heartbeat(t *testing.T, runIDs ...string) error {
+	t.Helper()
+	stats := &coordinatorv1.WorkerStats{}
+	for _, id := range runIDs {
+		stats.RunningTasks = append(stats.RunningTasks, &coordinatorv1.RunningTask{DagName: "dag", DagRunId: id, AttemptKey: "attempt-" + id})
+	}
+	_, err := w.worker.Heartbeat(callContext(t), &coordinatorv1.HeartbeatRequest{WorkerId: "worker-1", Host: "host-a", Stats: stats})
+	return err
+}
+
+// waitRemoved sends heartbeats listing runIDs until the coordinator refuses
+// them as removed, and fails the test if that takes longer than within.
+func (w connectedWorker) waitRemoved(t *testing.T, within time.Duration, runIDs ...string) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		err := w.heartbeat(t, runIDs...)
+		if status.Code(err) == codes.Unauthenticated {
+			assert.Equal(t, "this worker was removed from the coordinator", status.Convert(err).Message())
+			return
+		}
+		require.NoError(t, err)
+		require.True(t, time.Now().Before(deadline), "the worker was not removed within %v", within)
+		time.Sleep(time.Second)
+	}
+}
+
+// A connected worker in removal with finish keeps reporting the run it
+// holds, gets no new task, and is removed once it holds no run and 30
+// seconds have passed (Spec 108 §Removal).
+func TestRemoveConnectedWorkerFinish(t *testing.T) {
+	t.Parallel()
+	w := startConnectedWorker(t)
+	require.NoError(t, w.heartbeat(t, "run-1"))
+
+	resp, err := w.admin.RemoveWorker(w.tokenCtx, &coordinatorv1.RemoveWorkerRequest{WorkerId: "worker-1"})
+	require.NoError(t, err)
+	assert.Equal(t, coordinatorv1.WorkerRemovalState_WORKER_REMOVAL_STATE_REMOVING, resp.State)
+	removingAt := time.Now()
+	require.NoError(t, w.heartbeat(t, "run-1"), "the held run still reports")
+	pollCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err = w.worker.Poll(pollCtx, &coordinatorv1.PollRequest{WorkerId: "worker-1", PollerId: "poller-1"})
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "Poll hands out no task: %v", err)
+
+	w.waitRemoved(t, time.Minute)
+	assert.GreaterOrEqual(t, time.Since(removingAt), 29*time.Second, "not before 30 seconds in removing")
 }
