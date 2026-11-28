@@ -3,7 +3,7 @@
 
 import { render, screen } from '@testing-library/react';
 import React from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   PlaintextReason,
   WorkerConnection,
@@ -16,6 +16,9 @@ import { I18nProvider } from '@/i18n/I18nProvider';
 import WorkersSummary from '../WorkersSummary';
 
 type Worker = components['schemas']['Worker'];
+
+// The list renders without a signed-in user; Add worker is for admins only.
+vi.mock('@/contexts/AuthContext', () => ({ useIsAdmin: () => false }));
 
 function worker(
   labels: Record<string, string>,
