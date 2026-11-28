@@ -280,15 +280,14 @@ message WorkerInfo {
   // Why a plaintext worker uses h2c: peer.insecure, no TLS source, tls
   // failed on the network path, or older version. Empty otherwise.
   string plaintext_reason = 12;
+  // Where the worker runs, from its heartbeat; unset when it reports none.
+  HostEnvironment environment = 13;
   // The worker certificate the worker's last heartbeat arrived with, and
   // the invite it names. Empty for a worker on the peer token.
-  string certificate_id = 13;
-  string invite_id = 14;
+  string certificate_id = 14;
+  string invite_id = 15;
   // True while the worker's certificate is removing.
-  bool removing = 15;
-  // Where the worker runs, as its heartbeat reports. Unspecified when it
-  // reports none.
-  HostEnvironment environment = 16;
+  bool removing = 16;
 }
 
 // How a worker's heartbeat reaches the coordinator.
@@ -934,6 +933,10 @@ message EnrollResponse {
 message RemoveWorkerRequest {
   string worker_id = 1;
   RemoveWorkerRuns runs = 2;
+  // The certificate the worker was listed with, or empty for any. A
+  // removal of a revoked one answers REMOVED; one the worker neither
+  // connects with nor holds fails with FailedPrecondition.
+  string certificate_id = 3;
 }
 
 // What a removal does with the runs the worker holds.

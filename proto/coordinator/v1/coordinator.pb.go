@@ -1783,15 +1783,14 @@ type WorkerInfo struct {
 	// Why a plaintext worker uses h2c: peer.insecure, no TLS source, tls
 	// failed on the network path, or older version. Empty otherwise.
 	PlaintextReason string `protobuf:"bytes,12,opt,name=plaintext_reason,json=plaintextReason,proto3" json:"plaintext_reason,omitempty"`
+	// Where the worker runs, from its heartbeat; unset when it reports none.
+	Environment HostEnvironment `protobuf:"varint,13,opt,name=environment,proto3,enum=coordinator.v1.HostEnvironment" json:"environment,omitempty"`
 	// The worker certificate the worker's last heartbeat arrived with, and
 	// the invite it names. Empty for a worker on the peer token.
-	CertificateId string `protobuf:"bytes,13,opt,name=certificate_id,json=certificateId,proto3" json:"certificate_id,omitempty"`
-	InviteId      string `protobuf:"bytes,14,opt,name=invite_id,json=inviteId,proto3" json:"invite_id,omitempty"`
+	CertificateId string `protobuf:"bytes,14,opt,name=certificate_id,json=certificateId,proto3" json:"certificate_id,omitempty"`
+	InviteId      string `protobuf:"bytes,15,opt,name=invite_id,json=inviteId,proto3" json:"invite_id,omitempty"`
 	// True while the worker's certificate is removing.
-	Removing bool `protobuf:"varint,15,opt,name=removing,proto3" json:"removing,omitempty"`
-	// Where the worker runs, as its heartbeat reports. Unspecified when it
-	// reports none.
-	Environment   HostEnvironment `protobuf:"varint,16,opt,name=environment,proto3,enum=coordinator.v1.HostEnvironment" json:"environment,omitempty"`
+	Removing      bool `protobuf:"varint,16,opt,name=removing,proto3" json:"removing,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1905,6 +1904,13 @@ func (x *WorkerInfo) GetPlaintextReason() string {
 	return ""
 }
 
+func (x *WorkerInfo) GetEnvironment() HostEnvironment {
+	if x != nil {
+		return x.Environment
+	}
+	return HostEnvironment_HOST_ENVIRONMENT_UNSPECIFIED
+}
+
 func (x *WorkerInfo) GetCertificateId() string {
 	if x != nil {
 		return x.CertificateId
@@ -1924,13 +1930,6 @@ func (x *WorkerInfo) GetRemoving() bool {
 		return x.Removing
 	}
 	return false
-}
-
-func (x *WorkerInfo) GetEnvironment() HostEnvironment {
-	if x != nil {
-		return x.Environment
-	}
-	return HostEnvironment_HOST_ENVIRONMENT_UNSPECIFIED
 }
 
 func (x *WorkerInfo) SetWorkerId(v string) {
@@ -1981,6 +1980,10 @@ func (x *WorkerInfo) SetPlaintextReason(v string) {
 	x.PlaintextReason = v
 }
 
+func (x *WorkerInfo) SetEnvironment(v HostEnvironment) {
+	x.Environment = v
+}
+
 func (x *WorkerInfo) SetCertificateId(v string) {
 	x.CertificateId = v
 }
@@ -1991,10 +1994,6 @@ func (x *WorkerInfo) SetInviteId(v string) {
 
 func (x *WorkerInfo) SetRemoving(v bool) {
 	x.Removing = v
-}
-
-func (x *WorkerInfo) SetEnvironment(v HostEnvironment) {
-	x.Environment = v
 }
 
 type WorkerInfo_builder struct {
@@ -2016,15 +2015,14 @@ type WorkerInfo_builder struct {
 	// Why a plaintext worker uses h2c: peer.insecure, no TLS source, tls
 	// failed on the network path, or older version. Empty otherwise.
 	PlaintextReason string
+	// Where the worker runs, from its heartbeat; unset when it reports none.
+	Environment HostEnvironment
 	// The worker certificate the worker's last heartbeat arrived with, and
 	// the invite it names. Empty for a worker on the peer token.
 	CertificateId string
 	InviteId      string
 	// True while the worker's certificate is removing.
 	Removing bool
-	// Where the worker runs, as its heartbeat reports. Unspecified when it
-	// reports none.
-	Environment HostEnvironment
 }
 
 func (b0 WorkerInfo_builder) Build() *WorkerInfo {
@@ -2043,10 +2041,10 @@ func (b0 WorkerInfo_builder) Build() *WorkerInfo {
 	x.Version = b.Version
 	x.Connection = b.Connection
 	x.PlaintextReason = b.PlaintextReason
+	x.Environment = b.Environment
 	x.CertificateId = b.CertificateId
 	x.InviteId = b.InviteId
 	x.Removing = b.Removing
-	x.Environment = b.Environment
 	return m0
 }
 
@@ -9532,9 +9530,13 @@ func (b0 EnrollResponse_builder) Build() *EnrollResponse {
 }
 
 type RemoveWorkerRequest struct {
-	state         protoimpl.MessageState `protogen:"hybrid.v1"`
-	WorkerId      string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
-	Runs          RemoveWorkerRuns       `protobuf:"varint,2,opt,name=runs,proto3,enum=coordinator.v1.RemoveWorkerRuns" json:"runs,omitempty"`
+	state    protoimpl.MessageState `protogen:"hybrid.v1"`
+	WorkerId string                 `protobuf:"bytes,1,opt,name=worker_id,json=workerId,proto3" json:"worker_id,omitempty"`
+	Runs     RemoveWorkerRuns       `protobuf:"varint,2,opt,name=runs,proto3,enum=coordinator.v1.RemoveWorkerRuns" json:"runs,omitempty"`
+	// The certificate the worker was listed with, or empty for any. A
+	// removal of a revoked one answers REMOVED; one the worker neither
+	// connects with nor holds fails with FailedPrecondition.
+	CertificateId string `protobuf:"bytes,3,opt,name=certificate_id,json=certificateId,proto3" json:"certificate_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9578,6 +9580,13 @@ func (x *RemoveWorkerRequest) GetRuns() RemoveWorkerRuns {
 	return RemoveWorkerRuns_REMOVE_WORKER_RUNS_UNSPECIFIED
 }
 
+func (x *RemoveWorkerRequest) GetCertificateId() string {
+	if x != nil {
+		return x.CertificateId
+	}
+	return ""
+}
+
 func (x *RemoveWorkerRequest) SetWorkerId(v string) {
 	x.WorkerId = v
 }
@@ -9586,11 +9595,19 @@ func (x *RemoveWorkerRequest) SetRuns(v RemoveWorkerRuns) {
 	x.Runs = v
 }
 
+func (x *RemoveWorkerRequest) SetCertificateId(v string) {
+	x.CertificateId = v
+}
+
 type RemoveWorkerRequest_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
 	WorkerId string
 	Runs     RemoveWorkerRuns
+	// The certificate the worker was listed with, or empty for any. A
+	// removal of a revoked one answers REMOVED; one the worker neither
+	// connects with nor holds fails with FailedPrecondition.
+	CertificateId string
 }
 
 func (b0 RemoveWorkerRequest_builder) Build() *RemoveWorkerRequest {
@@ -9599,6 +9616,7 @@ func (b0 RemoveWorkerRequest_builder) Build() *RemoveWorkerRequest {
 	_, _ = b, x
 	x.WorkerId = b.WorkerId
 	x.Runs = b.Runs
+	x.CertificateId = b.CertificateId
 	return m0
 }
 
@@ -9787,11 +9805,11 @@ const file_proto_coordinator_v1_coordinator_proto_rawDesc = "" +
 	"\n" +
 	"connection\x18\v \x01(\x0e2 .coordinator.v1.WorkerConnectionR\n" +
 	"connection\x12)\n" +
-	"\x10plaintext_reason\x18\f \x01(\tR\x0fplaintextReason\x12%\n" +
-	"\x0ecertificate_id\x18\r \x01(\tR\rcertificateId\x12\x1b\n" +
-	"\tinvite_id\x18\x0e \x01(\tR\binviteId\x12\x1a\n" +
-	"\bremoving\x18\x0f \x01(\bR\bremoving\x12A\n" +
-	"\venvironment\x18\x10 \x01(\x0e2\x1f.coordinator.v1.HostEnvironmentR\venvironment\x1a9\n" +
+	"\x10plaintext_reason\x18\f \x01(\tR\x0fplaintextReason\x12A\n" +
+	"\venvironment\x18\r \x01(\x0e2\x1f.coordinator.v1.HostEnvironmentR\venvironment\x12%\n" +
+	"\x0ecertificate_id\x18\x0e \x01(\tR\rcertificateId\x12\x1b\n" +
+	"\tinvite_id\x18\x0f \x01(\tR\binviteId\x12\x1a\n" +
+	"\bremoving\x18\x10 \x01(\bR\bremoving\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x16\n" +
@@ -10209,10 +10227,11 @@ const file_proto_coordinator_v1_coordinator_proto_rawDesc = "" +
 	"\x11keeps_certificate\x18\x05 \x01(\bR\x10keepsCertificate\"Y\n" +
 	"\x0eEnrollResponse\x12 \n" +
 	"\vcertificate\x18\x01 \x01(\fR\vcertificate\x12%\n" +
-	"\x0eca_certificate\x18\x02 \x01(\fR\rcaCertificate\"h\n" +
+	"\x0eca_certificate\x18\x02 \x01(\fR\rcaCertificate\"\x8f\x01\n" +
 	"\x13RemoveWorkerRequest\x12\x1b\n" +
 	"\tworker_id\x18\x01 \x01(\tR\bworkerId\x124\n" +
-	"\x04runs\x18\x02 \x01(\x0e2 .coordinator.v1.RemoveWorkerRunsR\x04runs\"y\n" +
+	"\x04runs\x18\x02 \x01(\x0e2 .coordinator.v1.RemoveWorkerRunsR\x04runs\x12%\n" +
+	"\x0ecertificate_id\x18\x03 \x01(\tR\rcertificateId\"y\n" +
 	"\x14RemoveWorkerResponse\x128\n" +
 	"\x05state\x18\x01 \x01(\x0e2\".coordinator.v1.WorkerRemovalStateR\x05state\x12'\n" +
 	"\x0fcertificate_ids\x18\x02 \x03(\tR\x0ecertificateIds*P\n" +
