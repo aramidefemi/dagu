@@ -212,18 +212,22 @@ func TestRemoveConnectedWorkerFinish(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(removalCalled), 30*time.Second, "not before 30 seconds in removing")
 }
 
-// runningHeartbeat sends the worker's heartbeat listing the run of task,
-// and returns the attempt keys the coordinator asks it to cancel.
+// runningHeartbeat sends the worker's heartbeat listing the run of task and
+// renews the run's lease, as a worker does, and returns the attempt keys
+// the coordinator asks it to cancel.
 func (w connectedWorker) runningHeartbeat(t *testing.T, task *coordinatorv1.Task) ([]string, error) {
 	t.Helper()
+	running := []*coordinatorv1.RunningTask{{
+		DagName: task.Target, DagRunId: task.DagRunId, AttemptKey: task.AttemptKey,
+		RootDagRunName: task.RootDagRunName, RootDagRunId: task.RootDagRunId,
+	}}
 	resp, err := w.worker.Heartbeat(callContext(t), &coordinatorv1.HeartbeatRequest{
-		WorkerId: "worker-1", Host: "host-a",
-		Stats: &coordinatorv1.WorkerStats{RunningTasks: []*coordinatorv1.RunningTask{{
-			DagName: task.Target, DagRunId: task.DagRunId, AttemptKey: task.AttemptKey,
-			RootDagRunName: task.RootDagRunName, RootDagRunId: task.RootDagRunId,
-		}}},
+		WorkerId: "worker-1", Host: "host-a", Stats: &coordinatorv1.WorkerStats{RunningTasks: running},
 	})
 	if err != nil {
+		return nil, err
+	}
+	if _, err := w.worker.RunHeartbeat(callContext(t), &coordinatorv1.RunHeartbeatRequest{WorkerId: "worker-1", RunningTasks: running}); err != nil {
 		return nil, err
 	}
 	var keys []string
@@ -265,17 +269,20 @@ func TestRemoveConnectedWorkerStop(t *testing.T) {
 	require.NoError(t, err, "the held run still reports")
 	assert.Contains(t, cancelled, task.AttemptKey, "the run gets the cancel request")
 
-	// The loop wakes at the deadline; a heartbeat each second sees the
-	// revocation within a second of it.
+	// The deadline wakes the coordinator at once; a heartbeat each second
+	// sees the revocation within a second of it.
 	const margin = 3 * time.Second
 	for {
 		_, err := w.runningHeartbeat(t, task)
+		refusedAt := time.Now()
 		if status.Code(err) == codes.Unauthenticated {
-			break
+			assert.Equal(t, "this worker was removed from the coordinator", status.Convert(err).Message())
+			assert.False(t, refusedAt.Before(calledAt.Add(2*time.Minute)), "held until the 2-minute wait ends")
+			assert.True(t, refusedAt.Before(repliedAt.Add(2*time.Minute+margin)), "removed by the deadline")
+			return
 		}
 		require.NoError(t, err)
-		require.True(t, time.Now().Before(repliedAt.Add(2*time.Minute+margin)), "not removed by the deadline")
+		require.True(t, refusedAt.Before(repliedAt.Add(2*time.Minute+margin)), "not removed by the deadline")
 		time.Sleep(time.Second)
 	}
-	assert.GreaterOrEqual(t, time.Since(calledAt), 2*time.Minute, "held until the 2-minute wait ends")
 }

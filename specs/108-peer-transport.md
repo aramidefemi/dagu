@@ -786,28 +786,30 @@ or `stop`:
   reread that succeeds. Until then, the worker's calls to it for the runs
   it held keep working, and it accepts no new task there, since the
   acceptance reads the store.
-- With `stop`, the coordinator requests the cancellation of each run, also
-  a run whose acceptance was under way when the removal began: after a
-  coordinator creates a task's lease, it reads the certificate's state
-  again and sends the request when a removal with `stop` began, and the
-  acceptance stands. The request marks the attempt for cancellation; the
-  worker that holds the lease learns of it from its heartbeat and ends the
-  run. The coordinator does not end the attempt itself, so a cancellation
-  never races an acceptance of the attempt. The certificate is revoked
-  when the runs end, but not before 30 seconds in `removing`, when no
-  worker that holds it has a fresh heartbeat, or 2 minutes after the
-  removal with `stop` was stored, whichever comes first. At the 2-minute
-  mark the certificate is revoked first, whatever the cancel requests did,
-  and each removal is revoked on its own, so one that fails to revoke
-  holds up no other. Each reread sends the requests again for the runs
-  still held while the removal waits, so a run an earlier pass missed can
-  get one too. A pass that cannot list the leases sends none, and a
-  removal past its 2-minute wait is revoked then all the same, also when
-  the reread of the removals fails, while runs may still hold their
-  leases. Runs without a final status by then are left to the stale-lease
-  check.
-- A stop cancels only the attempts whose lease names the removed
-  certificate, whatever a heartbeat reports. A lease of another certificate
+- With `stop`, the coordinator requests the cancellation of each run, also a
+  run whose acceptance was under way when the removal began: after a
+  coordinator creates a task's lease, it reads the certificate's state again
+  and sends the request when a removal with `stop` began, and the acceptance
+  stands. The request marks the attempt for cancellation; the worker that
+  holds the lease learns of it from its heartbeat and ends the run. The
+  coordinator does not end the attempt itself, so a cancellation never races
+  an acceptance of the attempt. The certificate is revoked when the runs
+  end, but not before 30 seconds in `removing`, when no worker that holds it
+  has a fresh heartbeat, or 2 minutes after the removal with `stop` was
+  stored, whichever comes first. At the 2-minute mark the certificate is
+  revoked first, whatever the cancel requests did: each removal's deadline
+  does only its revocation, apart from the rereads, the listings, the cancel
+  requests, and every other removal, so a slow or failing one holds up no
+  other. Each reread sends the requests again for the runs still held while
+  the removal waits, so a run an earlier pass missed can get one too. A pass
+  that cannot list the leases sends none, and a removal past its 2-minute
+  wait is revoked then all the same, also when the reread of the removals
+  fails, while runs may still hold their leases. Runs without a final status
+  by then are left to the stale-lease check.
+- A stop cancels only the attempts whose lease names the removed certificate
+  as the request is recorded on the lease, a stale lease included, whatever
+  a heartbeat reports. Both the stop's passes and an acceptance that finds a
+  stop removal record the request that way. A lease of another certificate
   is never canceled, and neither is a lease that names no certificate, that
   of a worker on the peer token or one written by a coordinator that
   predates the field, nor an attempt without a lease. Such a run goes on
@@ -1192,11 +1194,11 @@ The Workers page is the list of workers on System status.
 
 ## Constraints
 
-- A coordinator rereads the revoked and `removing` sets every 30 seconds,
-  rereads them once more when a removal's 2-minute wait for stopped runs
-  ends, at once when that end has already passed, and then at most every 5
-  seconds for each removal that stays due. It prunes certificate and ended
-  invite records once a day. A worker with a certificate refreshes its lock
+- A coordinator rereads the revoked and `removing` sets every 30 seconds.
+  It revokes a removal with `stop` when its 2-minute wait ends, at once
+  when that end has already passed, and tries a revocation that failed
+  again at most every 5 seconds, for that removal alone. It prunes
+  certificate and ended invite records once a day. A worker with a certificate refreshes its lock
   at an interval shorter than 30 seconds. Nothing else in this spec runs on
   a timer.
 - The reread reads the records of `removing` and `revoked` certificates

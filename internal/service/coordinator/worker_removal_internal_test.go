@@ -14,6 +14,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2145,4 +2146,148 @@ func TestStopDeadlineRetryPerCertificate(t *testing.T) {
 		return f.state(t, second) == persis.WorkerCertificateRevoked
 	}, 4*time.Second, 10*time.Millisecond, "revoked at its deadline, a second after the first one's")
 	assert.Equal(t, persis.WorkerCertificateRemoving, f.state(t, first))
+}
+
+// A lease an older coordinator wrote names no certificate, and its claim is
+// still on disk. A stop removal lands, and the worker retries the claim's
+// acceptance, which goes on since the claim holds the lease. The lease
+// names no certificate, so the acceptance sends no cancel request (Spec
+// 108 §Removal).
+func TestStopAcceptanceRetrySparesUnnamedLease(t *testing.T) {
+	f := newRemovalFixture(t)
+	w := f.enroll(t, "worker-a")
+	f.heartbeat(t, f.h, w)
+	attempt := f.runs.addAttempt(ir.DAGRunRef{Name: "dag", ID: "run-3"},
+		&ir.DAGRunStatus{Name: "dag", DAGRunID: "run-3", AttemptID: "attempt-1", Status: ir.Queued})
+	require.NoError(t, f.dispatches.Enqueue(t.Context(), &dispatch.DispatchTask{
+		DAGRunID: "run-3", Target: "dag", AttemptID: "attempt-1", AttemptKey: attemptKeyOf("run-3"),
+	}))
+	task, err := f.poll(t, f.h, w)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.NoError(t, f.leases.Upsert(t.Context(), dispatch.DAGRunLease{
+		AttemptKey: task.AttemptKey, DAGRun: ir.DAGRunRef{Name: "dag", ID: "run-3"}, AttemptID: "attempt-1",
+		WorkerID: w.id, ClaimToken: task.ClaimToken, ClaimedAt: f.now.UnixMilli(), LastHeartbeatAt: f.now.UnixMilli(),
+	}))
+	f.removeStop(t, w)
+
+	ack, err := f.h.AckTaskClaim(w.ctx, &coordinatorv1.AckTaskClaimRequest{WorkerId: w.id, ClaimToken: task.ClaimToken, AttemptKey: task.AttemptKey})
+	require.NoError(t, err)
+	assert.True(t, ack.Accepted)
+	attempt.mu.Lock()
+	defer attempt.mu.Unlock()
+	assert.False(t, attempt.aborting, "the unnamed lease keeps its run")
+}
+
+// A lease that names the removed certificate has gone stale, as when its
+// worker stopped reporting for a while. The stop still sends its run the
+// cancel request (Spec 108 §Removal).
+func TestStopRemovalCancelsStaleNamedLease(t *testing.T) {
+	f := newRemovalFixture(t)
+	w := f.enroll(t, "worker-a")
+	attempt := f.runs.addAttempt(ir.DAGRunRef{Name: "dag", ID: "run-1"},
+		&ir.DAGRunStatus{Name: "dag", DAGRunID: "run-1", AttemptID: "attempt-1", Status: ir.Running})
+	f.lease(t, w, "run-1")
+	f.now = removalStart.Add(time.Hour)
+	f.heartbeat(t, f.h, w)
+
+	f.removeStop(t, w)
+	attempt.mu.Lock()
+	defer attempt.mu.Unlock()
+	assert.True(t, attempt.aborting, "the run gets the cancel request")
+}
+
+// blockingListAll holds every lease listing after the first until release
+// closes, as a slow store does.
+type blockingListAll struct {
+	dispatch.DAGRunLeaseStore
+	release <-chan struct{}
+	calls   atomic.Int32
+}
+
+func (s *blockingListAll) ListAll(ctx context.Context) ([]dispatch.DAGRunLease, error) {
+	if s.calls.Add(1) > 1 {
+		<-s.release
+	}
+	return s.DAGRunLeaseStore.ListAll(ctx)
+}
+
+// A reread starts just before a stop removal's deadline and its lease
+// listing hangs across it. The deadline revokes the certificate all the
+// same, since it waits on no reread (Spec 108 §Removal).
+func TestStopDeadlineDuringBlockedReread(t *testing.T) {
+	f := newRemovalFixture(t)
+	w := f.enroll(t, "worker-a")
+	f.heartbeat(t, f.h, w, "run-1")
+	f.lease(t, w, "run-1")
+	f.removeStop(t, w)
+	deadline := removalStart.Add(stopRunsWait)
+	f.now = deadline.Add(-200 * time.Millisecond)
+	f.heartbeat(t, f.h, w, "run-1")
+	f.lease(t, w, "run-1")
+	started := time.Now()
+	f.h.clock = func() time.Time { return f.now.Add(time.Since(started)) }
+	release := make(chan struct{})
+	f.h.dagRunLeaseStore = &blockingListAll{DAGRunLeaseStore: f.leases, release: release}
+	f.h.removalReread = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	f.h.startPeerMaintenance(ctx)
+	t.Cleanup(func() {
+		cancel()
+		close(release)
+		f.h.waitPeerMaintenance()
+	})
+
+	require.Eventually(t, func() bool {
+		return f.state(t, w) == persis.WorkerCertificateRevoked
+	}, 3*time.Second, 10*time.Millisecond, "revoked at the deadline while a reread hangs")
+}
+
+// blockRevokeOf holds every revocation of the certificate id until release
+// closes, as a store that hangs does.
+type blockRevokeOf struct {
+	persis.WorkerCertificateStore
+	id      string
+	release <-chan struct{}
+}
+
+func (s blockRevokeOf) SetState(ctx context.Context, id string, state persis.WorkerCertificateState) (persis.WorkerCertificate, error) {
+	if id == s.id && state == persis.WorkerCertificateRevoked {
+		<-s.release
+	}
+	return s.WorkerCertificateStore.SetState(ctx, id, state)
+}
+
+// Two stop removals whose deadlines are a second apart. The first one's
+// revocation hangs; the second is still revoked at its own deadline (Spec
+// 108 §Removal).
+func TestStopDeadlineBlockedRevocation(t *testing.T) {
+	f := newRemovalFixture(t)
+	first := f.enroll(t, "worker-a")
+	second := f.enroll(t, "worker-b")
+	f.heartbeat(t, f.h, first, "run-1")
+	f.heartbeat(t, f.h, second, "run-2")
+	f.removeStop(t, first)
+	f.now = removalStart.Add(time.Second)
+	f.removeStop(t, second)
+
+	f.now = removalStart.Add(stopRunsWait).Add(-500 * time.Millisecond)
+	f.heartbeat(t, f.h, first, "run-1")
+	f.heartbeat(t, f.h, second, "run-2")
+	started := time.Now()
+	f.h.clock = func() time.Time { return f.now.Add(time.Since(started)) }
+	release := make(chan struct{})
+	f.h.workerCertificates = blockRevokeOf{WorkerCertificateStore: f.certs, id: first.certID, release: release}
+	f.h.removalReread = time.Hour
+	ctx, cancel := context.WithCancel(t.Context())
+	f.h.startPeerMaintenance(ctx)
+	t.Cleanup(func() {
+		cancel()
+		close(release)
+		f.h.waitPeerMaintenance()
+	})
+
+	require.Eventually(t, func() bool {
+		return f.state(t, second) == persis.WorkerCertificateRevoked
+	}, 4*time.Second, 10*time.Millisecond, "revoked at its deadline while the first revocation hangs")
 }
