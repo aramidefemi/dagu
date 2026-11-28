@@ -52,10 +52,13 @@ func serve(t *testing.T, handler http.Handler, method, target string) int {
 func TestWorkerRemovalRouteTakesLiteralWorkerIDs(t *testing.T) {
 	t.Parallel()
 
-	a, _ := rolesAPI(&inviteCoordinatorStub{})
+	stub := &inviteCoordinatorStub{}
+	a, _ := rolesAPI(stub)
 	router := workerAccessRouter(t, a, auth.RoleAdmin)
 	for _, id := range []string{"invites", "join-readiness"} {
-		assert.Equal(t, http.StatusNotImplemented, serve(t, router, http.MethodDelete, "/api/v1/workers/"+id+"?certificateId=cert-1"), id)
+		assert.Equal(t, http.StatusOK, serve(t, router, http.MethodDelete, "/api/v1/workers/"+id+"?certificateId=cert-1"), id)
+		require.NotNil(t, stub.removed, id)
+		assert.Equal(t, id, stub.removed.WorkerId)
 	}
 	assert.Equal(t, http.StatusOK, serve(t, router, http.MethodGet, "/api/v1/workers/invites"))
 	assert.Equal(t, http.StatusNoContent, serve(t, router, http.MethodDelete, "/api/v1/workers/invites/"+testInviteID))
@@ -73,10 +76,30 @@ func TestWorkerAccessRoleMatchesServingRouter(t *testing.T) {
 	for _, target := range []string{"/api/v1/workers/?certificateId=cert-1", "/api/v1/workers/a%2Fb?certificateId=cert-1"} {
 		adminStatus := serve(t, admin, http.MethodDelete, target)
 		viewerStatus := serve(t, viewer, http.MethodDelete, target)
-		if adminStatus == http.StatusNotImplemented {
-			assert.Equal(t, http.StatusForbidden, viewerStatus, target)
-		} else {
+		if adminStatus == http.StatusNotFound || adminStatus == http.StatusMethodNotAllowed {
 			assert.Equal(t, adminStatus, viewerStatus, target)
+		} else {
+			assert.Equal(t, http.StatusForbidden, viewerStatus, target)
 		}
+	}
+}
+
+// The worker ID in the removal path reaches the coordinator decoded exactly
+// once, also with escaped percent signs and slashes.
+func TestWorkerRemovalRouteDecodesOnce(t *testing.T) {
+	t.Parallel()
+
+	for escaped, want := range map[string]string{
+		"literal%25":   "literal%",
+		"literal%252F": "literal%2F",
+		"a%2Fb":        "a/b",
+		"a%20b":        "a b",
+	} {
+		stub := &inviteCoordinatorStub{}
+		a, _ := rolesAPI(stub)
+		status := serve(t, workerAccessRouter(t, a, auth.RoleAdmin), http.MethodDelete, "/api/v1/workers/"+escaped+"?certificateId=cert-1")
+		require.Equal(t, http.StatusOK, status, escaped)
+		require.NotNil(t, stub.removed, escaped)
+		assert.Equal(t, want, stub.removed.WorkerId, escaped)
 	}
 }
