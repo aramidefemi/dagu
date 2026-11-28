@@ -58,10 +58,12 @@ type WorkerCertificateStore interface {
 
 	// MarkRemoving moves an active certificate to removing, naming workerID
 	// as the worker that holds it, at the time now gives as the record is
-	// written. A removing certificate keeps the time it became removing and
-	// takes workerID, and a revoked one stays as it is. It returns the
-	// record as stored, or [ErrWorkerCertificateNotFound].
-	MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (WorkerCertificate, error)
+	// written. With stopRuns, it also records that time as when the removal
+	// asked the worker's runs to stop, unless an earlier time is recorded.
+	// A removing certificate keeps the time it became removing and takes
+	// workerID, and a revoked one stays as it is. It returns the record as
+	// stored, or [ErrWorkerCertificateNotFound].
+	MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time, stopRuns bool) (WorkerCertificate, error)
 
 	// SetState moves the certificate to state and returns the record as
 	// stored. States only move forward, from active to removing to revoked;
@@ -100,6 +102,9 @@ type WorkerCertificate struct {
 	LastHeartbeatAt time.Time
 	// RemovingAt is when the certificate became removing, or zero.
 	RemovingAt time.Time
+	// StopRunsAt is when its removal asked the worker's runs to stop, or
+	// zero.
+	StopRunsAt time.Time
 }
 
 // WorkerCertificateRemoval is a certificate in state removing or revoked.
@@ -113,6 +118,7 @@ type WorkerCertificateRemoval struct {
 	// WorkerIDs is the certificate's [WorkerCertificate.WorkerIDs].
 	WorkerIDs  []string
 	RemovingAt time.Time
+	StopRunsAt time.Time
 }
 
 // WorkerCertificateState is where a certificate is in its removal.
