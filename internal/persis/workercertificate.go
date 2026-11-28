@@ -56,12 +56,12 @@ type WorkerCertificateStore interface {
 	// caller can tell a reported change that is still to be written.
 	RecordHeartbeat(ctx context.Context, cert WorkerCertificate) (WorkerCertificate, error)
 
-	// MarkRemoving moves an active certificate to removing at at, naming
-	// workerID as the worker that holds it. A removing certificate keeps the
-	// time it became removing and takes workerID, and a revoked one stays
-	// as it is. It returns the record as stored, or
-	// [ErrWorkerCertificateNotFound].
-	MarkRemoving(ctx context.Context, id, workerID string, at time.Time) (WorkerCertificate, error)
+	// MarkRemoving moves an active certificate to removing, naming workerID
+	// as the worker that holds it, at the time now gives as the record is
+	// written. A removing certificate keeps the time it became removing and
+	// takes workerID, and a revoked one stays as it is. It returns the
+	// record as stored, or [ErrWorkerCertificateNotFound].
+	MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (WorkerCertificate, error)
 
 	// SetState moves the certificate to state and returns the record as
 	// stored. States only move forward, from active to removing to revoked;

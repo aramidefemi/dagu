@@ -147,24 +147,67 @@ func (w connectedWorker) waitRemoved(t *testing.T, within time.Duration, runIDs 
 	}
 }
 
+// dispatch queues a run of a one-step DAG through the coordinator, for
+// targetWorker when it is set.
+func (w connectedWorker) dispatch(t *testing.T, runID, targetWorker string) {
+	t.Helper()
+	_, err := w.admin.Dispatch(w.tokenCtx, &coordinatorv1.DispatchRequest{Task: &coordinatorv1.Task{
+		Operation:      coordinatorv1.Operation_OPERATION_START,
+		DagRunId:       runID,
+		Target:         "removal",
+		Definition:     "steps:\n  - name: wait\n    run: sleep 1\n",
+		AttemptId:      "a1b2c3d4e5f6",
+		TargetWorkerId: targetWorker,
+	}})
+	require.NoError(t, err)
+}
+
+// poll polls for a task as workerID with client and returns it, or nil when
+// none came within two seconds.
+func poll(t *testing.T, ctx context.Context, client coordinatorv1.CoordinatorServiceClient, workerID string) *coordinatorv1.Task {
+	t.Helper()
+	pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := client.Poll(pollCtx, &coordinatorv1.PollRequest{WorkerId: workerID, PollerId: workerID + "-poller"})
+	if status.Code(err) == codes.DeadlineExceeded {
+		return nil
+	}
+	require.NoError(t, err)
+	return resp.Task
+}
+
 // A connected worker in removal with finish keeps reporting the run it
-// holds, gets no new task, and is removed once it holds no run and 30
-// seconds have passed (Spec 108 §Removal).
+// holds. It cannot accept a task it claimed before the removal, gets no
+// queued task, which another worker takes, and is removed once it holds no
+// run and 30 seconds have passed (Spec 108 §Removal).
 func TestRemoveConnectedWorkerFinish(t *testing.T) {
 	t.Parallel()
 	w := startConnectedWorker(t)
-	require.NoError(t, w.heartbeat(t, "run-1"))
+	require.NoError(t, w.heartbeat(t, "run-0"))
+	_, err := w.admin.Heartbeat(w.tokenCtx, &coordinatorv1.HeartbeatRequest{WorkerId: "token-worker", Host: "host-b"})
+	require.NoError(t, err)
+	w.dispatch(t, "run-1", "worker-1")
+	claimed := poll(t, callContext(t), w.worker, "worker-1")
+	require.NotNil(t, claimed, "the worker claims its task before the removal")
 
+	// The lower bound of the removal's start comes before the call.
+	removalCalled := time.Now()
 	resp, err := w.admin.RemoveWorker(w.tokenCtx, &coordinatorv1.RemoveWorkerRequest{WorkerId: "worker-1"})
 	require.NoError(t, err)
 	assert.Equal(t, coordinatorv1.WorkerRemovalState_WORKER_REMOVAL_STATE_REMOVING, resp.State)
-	removingAt := time.Now()
-	require.NoError(t, w.heartbeat(t, "run-1"), "the held run still reports")
-	pollCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	_, err = w.worker.Poll(pollCtx, &coordinatorv1.PollRequest{WorkerId: "worker-1", PollerId: "poller-1"})
-	assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "Poll hands out no task: %v", err)
+	require.NoError(t, w.heartbeat(t, "run-0"), "the held run still reports")
+
+	ack, err := w.worker.AckTaskClaim(callContext(t), &coordinatorv1.AckTaskClaimRequest{
+		WorkerId: "worker-1", ClaimToken: claimed.ClaimToken, AttemptKey: claimed.AttemptKey,
+	})
+	require.NoError(t, err)
+	assert.False(t, ack.Accepted, "the task claimed before the removal is refused")
+	w.dispatch(t, "run-2", "")
+	assert.Nil(t, poll(t, callContext(t), w.worker, "worker-1"), "the removing worker gets no queued task")
+	taken := poll(t, w.tokenCtx, w.admin, "token-worker")
+	require.NotNil(t, taken, "another worker takes the queued task")
+	assert.Equal(t, "run-2", taken.DagRunId)
 
 	w.waitRemoved(t, time.Minute)
-	assert.GreaterOrEqual(t, time.Since(removingAt), 29*time.Second, "not before 30 seconds in removing")
+	assert.GreaterOrEqual(t, time.Since(removalCalled), 30*time.Second, "not before 30 seconds in removing")
 }

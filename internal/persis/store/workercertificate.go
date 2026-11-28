@@ -313,7 +313,7 @@ func joinWorkerID(ids []string, id string) []string {
 	return joined
 }
 
-func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, at time.Time) (persis.WorkerCertificate, error) {
+func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (persis.WorkerCertificate, error) {
 	var result persis.WorkerCertificate
 	err := retryConflict(ctx, func(ctx context.Context) error {
 		cert, current, err := s.load(ctx, id)
@@ -327,7 +327,9 @@ func (s *WorkerCertificateStore) MarkRemoving(ctx context.Context, id, workerID 
 		changed := false
 		if cert.State == persis.WorkerCertificateActive {
 			cert.State = persis.WorkerCertificateRemoving
-			cert.RemovingAt = at
+			// Taken for each write attempt, so a slow read or a retried
+			// swap does not count toward the time in removing.
+			cert.RemovingAt = now()
 			changed = true
 		}
 		// The removal record, not the newer heartbeat that load merges in,

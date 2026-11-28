@@ -551,7 +551,7 @@ func TestDispatchToNodeRemovedElsewhere(t *testing.T) {
 	require.NoError(t, certs.Create(t.Context(), persis.WorkerCertificate{
 		ID: "cert-1", KeyFingerprint: make([]byte, 32), State: persis.WorkerCertificateActive, WorkerID: "tokyo-gw", CreatedAt: time.Now(),
 	}))
-	_, err = certs.MarkRemoving(t.Context(), "cert-1", "tokyo-gw", time.Now())
+	_, err = certs.MarkRemoving(t.Context(), "cert-1", "tokyo-gw", time.Now)
 	require.NoError(t, err)
 	f.h.workerCertificates = certs
 	require.NoError(t, f.heartbeats.Upsert(t.Context(), dispatch.WorkerHeartbeatRecord{
@@ -669,7 +669,8 @@ func (s *getHook) Get(ctx context.Context, id string) (persis.WorkerCertificate,
 // A revocation lands after the acceptance read the certificate as active,
 // as when the acceptance stalls past the removal's minimum wait. The call
 // is refused and the lease stays, for the stale-lease check to end, since
-// a retry of the same claim may own it (Spec 108 §Removal).
+// a retry of the same claim may own it. The claim goes, so its expiry
+// never queues the attempt again (Spec 108 §Removal).
 func TestRevocationDuringAcceptance(t *testing.T) {
 	f := newRemovalFixture(t)
 	w := f.enroll(t, "worker-a")
@@ -691,6 +692,8 @@ func TestRevocationDuringAcceptance(t *testing.T) {
 	assert.Equal(t, codes.Unauthenticated, status.Code(err))
 	_, err = f.leases.Get(t.Context(), task.AttemptKey)
 	assert.NoError(t, err, "the lease stays for the stale-lease check")
+	_, err = f.dispatches.GetClaim(t.Context(), task.ClaimToken)
+	assert.ErrorIs(t, err, dispatch.ErrDispatchTaskNotFound, "the claim goes")
 }
 
 // A coordinator that starts while a worker is removing, as after a restart,
@@ -1396,4 +1399,97 @@ func TestSharedCertificateHeartbeatsBounded(t *testing.T) {
 		}
 	}
 	assert.LessOrEqual(t, records.calls, 2)
+}
+
+// removalDispatchFixture is a coordinator that dispatches to the bound
+// worker node-a on the certificate cert-1, with the certificate store the
+// test changes as another coordinator would.
+func removalDispatchFixture(t *testing.T) (*holdFixture, persis.WorkerCertificateStore) {
+	t.Helper()
+	f := newHoldFixture(t, 0)
+	certs, err := store.NewWorkerCertificateStore(testutil.NewMemoryBackend().Collection(persis.CollectionWorkerCertificates))
+	require.NoError(t, err)
+	require.NoError(t, certs.Create(t.Context(), persis.WorkerCertificate{
+		ID: "cert-1", KeyFingerprint: make([]byte, 32), State: persis.WorkerCertificateActive, WorkerID: "node-a", CreatedAt: time.Now(),
+	}))
+	f.h.workerCertificates = certs
+	require.NoError(t, f.heartbeats.Upsert(t.Context(), dispatch.WorkerHeartbeatRecord{
+		WorkerID: "node-a", LastHeartbeatAt: time.Now().UnixMilli(), CertificateID: "cert-1",
+	}))
+	return f, certs
+}
+
+func boundRepeatTask(runID string) *coordinatorv1.Task {
+	task := repeatTask(runID)
+	task.TargetWorkerId, task.BoundNode = "node-a", "node-a"
+	return task
+}
+
+// A repeat of a bound dispatch admitted before another coordinator removed
+// the worker succeeds on a coordinator that has not reread the removals,
+// as on one that has; a new dispatch to that worker is refused (Spec 108
+// §Removal).
+func TestDispatchRepeatToNodeRemovedElsewhere(t *testing.T) {
+	f, certs := removalDispatchFixture(t)
+	_, err := f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: boundRepeatTask("run-bound")})
+	require.NoError(t, err)
+	admitted := f.attempt("run-bound")
+	_, err = certs.MarkRemoving(t.Context(), "cert-1", "node-a", time.Now)
+	require.NoError(t, err)
+
+	_, err = f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: boundRepeatTask("run-bound")})
+	require.NoError(t, err)
+	assert.Same(t, admitted, f.attempt("run-bound"))
+	_, err = f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: boundRepeatTask("run-other")})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), "is being removed")
+}
+
+// failingCertificateRead fails every certificate read.
+type failingCertificateRead struct {
+	persis.WorkerCertificateStore
+}
+
+func (failingCertificateRead) Get(context.Context, string) (persis.WorkerCertificate, error) {
+	return persis.WorkerCertificate{}, errors.New("unreadable certificate")
+}
+
+// A bound dispatch whose worker's certificate cannot be read is refused as
+// unavailable, so the caller tries again, rather than admitted to a worker
+// that may be in removal.
+func TestDispatchToNodeWithUnreadableCertificate(t *testing.T) {
+	f, certs := removalDispatchFixture(t)
+	f.h.workerCertificates = failingCertificateRead{certs}
+
+	_, err := f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: boundRepeatTask("run-bound")})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Nil(t, f.runs.attempts["run-bound"], "nothing is created when refused")
+}
+
+// slowMarkRemoving moves the clock on before the removal is written, as a
+// slow store does.
+type slowMarkRemoving struct {
+	persis.WorkerCertificateStore
+	delay func()
+}
+
+func (s slowMarkRemoving) MarkRemoving(ctx context.Context, id, workerID string, now func() time.Time) (persis.WorkerCertificate, error) {
+	s.delay()
+	return s.WorkerCertificateStore.MarkRemoving(ctx, id, workerID, now)
+}
+
+// The removal's write takes longer than the minimum wait. The wait counts
+// from the write, so the worker's next idle heartbeat does not revoke it
+// (Spec 108 §Removal).
+func TestRemovingMinimumStartsAtWrite(t *testing.T) {
+	f := newRemovalFixture(t)
+	w := f.enroll(t, "worker-a")
+	f.heartbeat(t, f.h, w)
+	f.h.workerCertificates = slowMarkRemoving{WorkerCertificateStore: f.certs, delay: func() {
+		f.now = f.now.Add(removingMinimum + time.Second)
+	}}
+
+	f.remove(t, w)
+	f.heartbeat(t, f.h, w)
+	assert.Equal(t, persis.WorkerCertificateRemoving, f.state(t, w))
 }

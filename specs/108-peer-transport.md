@@ -737,6 +737,9 @@ or `stop`:
     `worker node "<node>" is being removed`. The coordinator reads the
     bound worker's certificate state from the store for that check, so a
     coordinator that has not reread the removals yet refuses the run too.
+    A repeat of a dispatch admitted before the removal still succeeds, and
+    a dispatch whose check cannot read the store fails with `Unavailable`,
+    so the caller tries again.
   - A worker accepts a task only while the store shows its certificate
     `active`: the coordinator that the acceptance reaches reads the
     certificate's state before it creates the task's lease. An acceptance
@@ -761,15 +764,16 @@ or `stop`:
   - A task counts as held from the moment the worker accepts it, which
     creates its lease, until the worker reports its end or its lease
     expires. The lease names the worker certificate the acceptance came
-    with. A task the worker never accepted returns to the queue when its
-    claim expires. A task whose acceptance was refused after its lease was
-    written does not: it ends through the stale-lease check.
+    with, and keeps the one it was written with, none included. A task the
+    worker never accepted returns to the queue when its claim expires. A
+    task whose acceptance was refused after its lease was written does not:
+    its claim is dropped, and it ends through the stale-lease check.
   - The certificate is held by the worker the removal names and by each
     worker whose fresh heartbeat carries it, so a worker ID that changes at
     a restart is still waited for.
-  - The certificate is revoked when no worker that holds it holds a task,
-    at least 30 seconds after the certificate became `removing`, or when no
-    worker that holds it has a fresh heartbeat.
+  - The certificate is revoked when no worker that holds it holds a task, at
+    least 30 seconds after the store wrote the certificate `removing`, or
+    when no worker that holds it has a fresh heartbeat.
   - The state survives a coordinator restart.
   - Every coordinator sees `removing` at its next successful reread,
     within 30 seconds while rereads succeed, and gives the worker no task
@@ -796,16 +800,14 @@ or `stop`:
   same, also when the reread of the removals fails, while runs may still
   hold their leases. Runs without a final status by then are left to the
   stale-lease check.
-- A stop cancels the attempts whose lease names the removed certificate,
-  and the runs that a worker whose fresh heartbeat carries the certificate
-  reports, unless the attempt has a lease. A lease decides which
-  certificate holds its attempt, whatever a heartbeat reports: a lease of
-  another certificate is never canceled, and neither is a lease that names
-  no certificate, that of a worker on the peer token or one written by a
-  coordinator that predates the field. After the
-  revocation, such a run ends through the stale-lease check. Only the
-  attempt that the lease or heartbeat names is canceled, not a newer
-  attempt of the same run.
+- A stop cancels only the attempts whose lease names the removed
+  certificate, whatever a heartbeat reports. A lease of another
+  certificate is never canceled, and neither is a lease that names no
+  certificate, that of a worker on the peer token or one written by a
+  coordinator that predates the field, nor an attempt without a lease.
+  After the revocation, such a run ends through the stale-lease check.
+  Only the attempt that the lease names is canceled, not a newer attempt
+  of the same run.
 - A removal with `stop` of a worker in `removing` cancels its runs as above.
 - A removal that names a worker ID whose heartbeat is stale, while a worker
   under another ID connects with the same certificate, as after a restart,
@@ -1258,7 +1260,7 @@ handshake error that caused the fallback.
 | A call with a revoked worker certificate | `Unauthenticated`: `this worker was removed from the coordinator` |
 | A call with a worker certificate to a coordinator that could not yet read the revoked set | `Unavailable`, so the worker tries again or tries the next coordinator |
 | A removal of a worker on the peer token | `FailedPrecondition`, saying to stop the worker on its host or to change the peer token |
-| An acceptance of a task by a worker whose certificate is `removing` | Not accepted, and the task returns to the queue when its claim expires. When the certificate is `revoked`: `Unauthenticated`, with the message above |
+| An acceptance of a task by a worker whose certificate is `removing` | Not accepted. Refused before its lease is written, the task returns to the queue when its claim expires; refused after, it ends through the stale-lease check. A retry of an acceptance that holds its lease goes on, as [Removal](#removal) states. When the certificate is `revoked`: `Unauthenticated`, with the message above |
 | A removal of a worker ID that no heartbeat or certificate names | `NotFound` |
 | A call over h2c with `coordinator.require_tls: true` | `Unauthenticated`, with the message of [Require TLS](#require-tls) |
 | An invite, removal, or join readiness call without the peer token | `Unauthenticated` |

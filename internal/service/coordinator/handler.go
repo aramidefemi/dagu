@@ -736,9 +736,23 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 	// in removal, or too old for the run's connections, rather than waiting
 	// for it (RFC 013 §Matching).
 	// The removal state is read from the store, since this coordinator's
-	// copy may not hold another coordinator's removal yet.
-	if req.Task.BoundNode != "" && !errors.Is(shortfall, errNoConnectionWorkers) && h.workerInRemoval(ctx, req.Task.TargetWorkerId) {
-		return nil, status.Errorf(codes.FailedPrecondition, "worker node %q is being removed", req.Task.BoundNode)
+	// copy may not hold another coordinator's removal yet. A repeat of a
+	// dispatch admitted before the removal still goes through.
+	if req.Task.BoundNode != "" && !errors.Is(shortfall, errNoConnectionWorkers) {
+		removing, err := h.workerInRemoval(ctx, req.Task.TargetWorkerId)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, "failed to read the worker's removal state; try again")
+		}
+		if removing {
+			admitted, err := h.admittedRepeat(ctx, req.Task)
+			if err != nil {
+				return nil, status.Error(prepareAttemptErrorCode(err), "failed to prepare attempt: "+err.Error())
+			}
+			if admitted {
+				return &coordinatorv1.DispatchResponse{}, nil
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "worker node %q is being removed", req.Task.BoundNode)
+		}
 	}
 	if shortfall != nil && req.Task.BoundNode != "" {
 		if errors.Is(shortfall, errNoConnectionWorkers) {
@@ -2355,9 +2369,16 @@ func (h *Handler) AckTaskClaim(ctx context.Context, req *coordinatorv1.AckTaskCl
 		return nil, status.Error(codes.Internal, "failed to create run lease: "+err.Error())
 	}
 	if err := h.settleAcceptedRun(ctx); err != nil {
+		// The lease is the stale-lease check's to end now, so the claim
+		// goes and its expiry never queues the attempt again.
+		if status.Code(err) != codes.Unavailable {
+			h.dropClaim(ctx, req.ClaimToken)
+		}
 		return nil, err
 	}
-	if err := h.dispatchTaskStore.DeleteClaim(ctx, req.ClaimToken); err != nil {
+	// A refusal of the same claim on another call may have dropped the
+	// claim already; the lease this call wrote stands.
+	if err := h.dispatchTaskStore.DeleteClaim(ctx, req.ClaimToken); err != nil && !errors.Is(err, dispatch.ErrDispatchTaskNotFound) {
 		return nil, status.Error(codes.Internal, "failed to finalize task claim: "+err.Error())
 	}
 

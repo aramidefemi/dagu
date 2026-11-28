@@ -205,7 +205,7 @@ func (h *Handler) RemoveWorker(ctx context.Context, req *coordinatorv1.RemoveWor
 func (h *Handler) startRemoval(ctx context.Context, certID, workerID string, now time.Time) (*coordinatorv1.RemoveWorkerResponse, error) {
 	// The removal names the worker as it connects now: a worker ID that
 	// changed at a restart may not have reached the record yet.
-	cert, err := h.workerCertificates.MarkRemoving(ctx, certID, workerID, now)
+	cert, err := h.workerCertificates.MarkRemoving(ctx, certID, workerID, h.clock)
 	if errors.Is(err, persis.ErrWorkerCertificateNotFound) {
 		// A worker back after its record was pruned connects before its
 		// heartbeat writes the record again, within a minute.
@@ -712,24 +712,43 @@ func workerRevokedSince(before, after []persis.WorkerCertificateRemoval, workerI
 
 // workerInRemoval reports whether the worker workerID is connected with a
 // certificate in removal, as this coordinator's copy or the store holds it.
-// A run bound to such a worker's node is refused.
-func (h *Handler) workerInRemoval(ctx context.Context, workerID string) bool {
+// A run bound to such a worker's node is refused. It fails when it cannot
+// read the worker's heartbeat or certificate, and a pruned record counts as
+// active.
+func (h *Handler) workerInRemoval(ctx context.Context, workerID string) (bool, error) {
 	hb, err := h.workerPresence(ctx, workerID)
-	if err != nil || hb == nil || hb.CertificateID == "" || !dispatch.WorkerHeartbeatFresh(*hb, h.clock().UTC(), h.staleHeartbeatThreshold) {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if hb == nil || hb.CertificateID == "" || !dispatch.WorkerHeartbeatFresh(*hb, h.clock().UTC(), h.staleHeartbeatThreshold) {
+		return false, nil
 	}
 	if _, removed := h.removals.get(hb.CertificateID); removed {
-		return true
+		return true, nil
 	}
 	if h.workerCertificates == nil {
-		return false
+		return false, nil
 	}
 	record, err := h.workerCertificates.Get(ctx, hb.CertificateID)
-	if err != nil || record.State == persis.WorkerCertificateActive {
-		return false
+	switch {
+	case errors.Is(err, persis.ErrWorkerCertificateNotFound):
+		return false, nil
+	case err != nil:
+		logger.Warn(ctx, "Failed to read a worker certificate", slog.String("certificate-id", hb.CertificateID), tag.Error(err))
+		return false, err
+	case record.State == persis.WorkerCertificateActive:
+		return false, nil
 	}
 	h.removals.apply(removalOf(record))
-	return true
+	return true, nil
+}
+
+// dropClaim deletes the claim claimToken, whose acceptance was refused after
+// its lease was written.
+func (h *Handler) dropClaim(ctx context.Context, claimToken string) {
+	if err := h.dispatchTaskStore.DeleteClaim(context.WithoutCancel(ctx), claimToken); err != nil && !errors.Is(err, dispatch.ErrDispatchTaskNotFound) {
+		logger.Warn(ctx, "Failed to drop a refused task claim", tag.Error(err))
+	}
 }
 
 // listPresence returns the shared heartbeat record of every worker.
